@@ -102,8 +102,8 @@ class Settings(BaseSettings):
     gemini_model_id: str = Field(default="", description="Gemini model ID override.")
 
     llm_provider: LLMProvider = Field(
-        default=LLMProvider.MOCK,
-        description="Active LLM provider.  Use 'mock' for local testing.",
+        default=LLMProvider.GROQ,
+        description="Active LLM provider.  Use 'mock' explicitly for local testing.",
     )
     llm_model_id: str = Field(
         default="",
@@ -169,6 +169,24 @@ class Settings(BaseSettings):
         """Strip accidental whitespace around API keys."""
         return v.strip() if isinstance(v, str) else v
 
+    @staticmethod
+    def is_placeholder_api_key(value: str) -> bool:
+        """Return True if an API key is empty or an unreplaced template placeholder."""
+        cleaned = value.strip().lower() if isinstance(value, str) else ""
+        if not cleaned:
+            return True
+        if cleaned.startswith("your-") or cleaned.endswith("-here"):
+            return True
+        return cleaned in {"changeme", "replace-me", "placeholder", "none", "null"}
+
+    def has_valid_groq_key(self) -> bool:
+        """Return True when GROQ_API_KEY is non-empty and not a placeholder."""
+        return not self.is_placeholder_api_key(self.groq_api_key)
+
+    def has_valid_gemini_key(self) -> bool:
+        """Return True when GEMINI_API_KEY is non-empty and not a placeholder."""
+        return not self.is_placeholder_api_key(self.gemini_api_key)
+
     def requires_groq_key(self) -> bool:
         return self.llm_provider == LLMProvider.GROQ
 
@@ -176,14 +194,35 @@ class Settings(BaseSettings):
         return self.llm_provider == LLMProvider.GEMINI
 
     def active_key_present(self) -> bool:
-        """Return True if the key for the active provider is set."""
+        """Return True if the key for the active provider is set and non-placeholder."""
         if self.llm_provider == LLMProvider.MOCK:
             return True
         if self.llm_provider == LLMProvider.GROQ:
-            return bool(self.groq_api_key)
+            return self.has_valid_groq_key()
         if self.llm_provider == LLMProvider.GEMINI:
-            return bool(self.gemini_api_key)
+            return self.has_valid_gemini_key()
         return False
+
+    def missing_required_keys(self) -> list[str]:
+        """Return required API key env var names that are missing or placeholders for active agents."""
+        from app.models.schemas import AgentRole
+
+        providers_in_use = {
+            self.get_agent_provider(role)
+            for role in (
+                AgentRole.PLANNER,
+                AgentRole.EXECUTOR_A,
+                AgentRole.EXECUTOR_B,
+                AgentRole.CRITIC,
+                AgentRole.JUDGE,
+            )
+        }
+        missing: list[str] = []
+        if "groq" in providers_in_use and not self.has_valid_groq_key():
+            missing.append("GROQ_API_KEY")
+        if "gemini" in providers_in_use and not self.has_valid_gemini_key():
+            missing.append("GEMINI_API_KEY")
+        return missing
 
     def get_agent_provider(self, role: Any) -> str:
         """Resolve the active LLM provider for a specific agent role."""

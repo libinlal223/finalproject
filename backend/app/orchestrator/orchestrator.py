@@ -169,10 +169,11 @@ class DebateOrchestrator:
     def _determine_effective_max_rounds(self, requested_rounds: int | None) -> int:
         """
         Enforce user max_rounds strictly bounded by server configuration.
+        Defaults to 2 rounds (bounded by server_max) when omitted.
         """
         server_max = self._settings.debate_max_rounds
         if requested_rounds is None:
-            return server_max
+            return max(1, min(2, server_max))
         return max(1, min(requested_rounds, server_max, 10))
 
     def _collect_claims(
@@ -784,7 +785,7 @@ class DebateOrchestrator:
                     retrieval_service=self._retrieval_service,
                     max_results_per_claim=min(2, self._settings.search_max_results),
                     max_total_sources=MAX_EVIDENCE_ITEMS,
-                    concurrency_limit=3,
+                    concurrency_limit=2,
                 )
                 retrieval_duration_ms = round((time.monotonic() - t_retrieval_start) * 1000, 1)
                 for item in evidence_items:

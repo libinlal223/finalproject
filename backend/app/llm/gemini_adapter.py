@@ -208,9 +208,9 @@ class GeminiLLMClient(BaseLLMClient):
         from app.config import get_settings
         settings = get_settings()
 
-        if not settings.gemini_api_key:
+        if not settings.has_valid_gemini_key():
             raise LLMAuthenticationError(
-                "GEMINI_API_KEY environment variable is not set."
+                "GEMINI_API_KEY environment variable is not set or still contains a placeholder value."
             )
 
         genai.configure(api_key=settings.gemini_api_key)

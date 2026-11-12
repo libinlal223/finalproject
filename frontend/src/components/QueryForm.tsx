@@ -15,7 +15,7 @@ interface QueryFormProps {
 
 export const QueryForm: React.FC<QueryFormProps> = ({ onSubmit, isLoading }) => {
   const [query, setQuery] = useState('');
-  const [maxRounds, setMaxRounds] = useState<number>(3);
+  const [maxRounds, setMaxRounds] = useState<number>(2);
   const [provider, setProvider] = useState<LLMProvider | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const isSubmittingRef = React.useRef(false);
@@ -110,8 +110,8 @@ export const QueryForm: React.FC<QueryFormProps> = ({ onSubmit, isLoading }) => 
                 />
                 <div className="slider-ticks">
                   <span>1 (Rapid)</span>
-                  <span>2</span>
-                  <span>3 (Default)</span>
+                  <span>2 (Default)</span>
+                  <span>3 (Max)</span>
                   <span>4</span>
                   <span>5 (In-depth)</span>
                 </div>

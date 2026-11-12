@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import type { DebateStatus } from '../types/api';
+import type { ClaimVerificationReport, DebateStatus } from '../types/api';
 
 interface FinalAnswerCardProps {
   finalAnswer: string | null;
@@ -9,6 +9,7 @@ interface FinalAnswerCardProps {
   verdictSummary?: string | null;
   unresolvedUncertainties?: string[];
   totalDurationMs?: number | null;
+  verificationReport?: ClaimVerificationReport | null;
   onReset: () => void;
 }
 
@@ -20,6 +21,7 @@ export const FinalAnswerCard: React.FC<FinalAnswerCardProps> = ({
   verdictSummary,
   unresolvedUncertainties,
   totalDurationMs,
+  verificationReport,
   onReset,
 }) => {
   const [copied, setCopied] = useState(false);
@@ -58,6 +60,55 @@ export const FinalAnswerCard: React.FC<FinalAnswerCardProps> = ({
     }
   };
 
+  const getVerificationBadge = () => {
+    if (!verificationReport) return null;
+    switch (verificationReport.report_status) {
+      case 'unavailable':
+        return (
+          <span className="status-badge badge-warning" data-testid="verification-status-badge">
+            External Evidence: Unavailable
+          </span>
+        );
+      case 'failed':
+        return (
+          <span className="status-badge badge-error" data-testid="verification-status-badge">
+            External Evidence: Failed
+          </span>
+        );
+      case 'partial':
+        return (
+          <span className="status-badge badge-warning" data-testid="verification-status-badge">
+            External Evidence: Partial ({verificationReport.claims_checked}/{verificationReport.results.length} checked)
+          </span>
+        );
+      case 'completed':
+        return verificationReport.evidence_count > 0 ? (
+          <span className="status-badge badge-success" data-testid="verification-status-badge">
+            External Evidence: Checked ({verificationReport.evidence_count} sources)
+          </span>
+        ) : (
+          <span className="status-badge badge-warning" data-testid="verification-status-badge">
+            External Evidence: 0 Sources Found
+          </span>
+        );
+      case 'no_claims':
+      default:
+        return (
+          <span className="status-badge badge-neutral" data-testid="verification-status-badge">
+            External Evidence: No Claims Checked
+          </span>
+        );
+    }
+  };
+
+  const isVerificationUnavailable =
+    status !== 'error' &&
+    verificationReport &&
+    (verificationReport.report_status === 'unavailable' ||
+      verificationReport.report_status === 'failed' ||
+      (verificationReport.report_status === 'partial' && verificationReport.evidence_count === 0) ||
+      (verificationReport.report_status === 'completed' && verificationReport.evidence_count === 0));
+
   return (
     <div className="final-answer-card">
       <div className="card-top-bar">
@@ -77,6 +128,7 @@ export const FinalAnswerCard: React.FC<FinalAnswerCardProps> = ({
             </h2>
             <div className="badge-row">
               {getStatusBadge(status)}
+              {getVerificationBadge()}
               <span className="round-badge">
                 {roundsCompleted} {roundsCompleted === 1 ? 'Round' : 'Rounds'} Completed
               </span>
@@ -149,6 +201,26 @@ export const FinalAnswerCard: React.FC<FinalAnswerCardProps> = ({
               >
                 <strong>Unadjudicated Fallback Notice:</strong> Debate stopped before adjudication.
                 The following candidate output has NOT been evaluated, verified, or synthesized by the Judge.
+              </div>
+            )}
+            {isVerificationUnavailable && (
+              <div
+                className="verification-unavailable-notice"
+                data-testid="verification-unavailable-notice"
+                style={{
+                  padding: '12px 16px',
+                  marginBottom: '16px',
+                  borderRadius: '8px',
+                  background: 'rgba(245, 158, 11, 0.12)',
+                  border: '1px solid rgba(245, 158, 11, 0.35)',
+                  color: '#FCD34D',
+                  fontSize: '0.875rem',
+                  lineHeight: '1.4',
+                }}
+              >
+                <strong>External Evidence Verification Unavailable:</strong> Judge adjudication completed,
+                but external evidence verification was unavailable ({verificationReport?.evidence_count ?? 0} sources retrieved).
+                The Judge did not independently verify unsupported claims against external sources.
               </div>
             )}
             {finalAnswer.split('\n\n').map((paragraph, idx) => (

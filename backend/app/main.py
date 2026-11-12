@@ -57,13 +57,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         settings.app_debug,
     )
 
-    if not settings.active_key_present():
-        logger.warning(
-            "LLM provider '%s' is active but its API key is not set.  "
-            "Multi-agent endpoints will fail until the key is configured.  "
-            "Use LLM_PROVIDER=mock for keyless local development.",
-            settings.llm_provider.value,
+    missing_keys = settings.missing_required_keys()
+    if missing_keys:
+        msg = (
+            f"Missing or placeholder API key(s) for active LLM provider "
+            f"'{settings.llm_provider.value}': {', '.join(missing_keys)}. "
+            "Configure valid keys in backend/.env (or environment variables), "
+            "or explicitly set LLM_PROVIDER=mock for offline development."
         )
+        logger.error(msg)
+        if settings.app_env.value != "test":
+            raise RuntimeError(msg)
 
     yield  # application is running
 

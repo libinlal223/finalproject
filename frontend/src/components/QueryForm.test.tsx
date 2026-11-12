@@ -25,7 +25,7 @@ describe('QueryForm Component', () => {
     expect(submitBtn).not.toBeDisabled();
 
     fireEvent.click(submitBtn);
-    expect(onSubmit).toHaveBeenCalledWith('Why is the sky blue?', 3, null);
+    expect(onSubmit).toHaveBeenCalledWith('Why is the sky blue?', 2, null);
   });
 
   it('disables submit button and shows warning if input is under 3 characters', () => {
@@ -64,7 +64,7 @@ describe('QueryForm Component', () => {
     fireEvent.change(textarea, { target: { value: 'Complex theoretical inquiry' } });
 
     fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
-    expect(onSubmit).toHaveBeenCalledWith('Complex theoretical inquiry', 3, null);
+    expect(onSubmit).toHaveBeenCalledWith('Complex theoretical inquiry', 2, null);
   });
 
   it('toggles settings panel and updates maxRounds and provider', () => {

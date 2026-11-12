@@ -186,6 +186,7 @@ export const App: React.FC = () => {
                     verdictSummary={response.verdict_summary}
                     unresolvedUncertainties={response.unresolved_uncertainties}
                     totalDurationMs={response.total_duration_ms}
+                    verificationReport={response.verification_report}
                     onReset={handleReset}
                   />
 

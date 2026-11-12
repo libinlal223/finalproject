@@ -289,9 +289,9 @@ class GroqLLMClient(BaseLLMClient):
         from app.config import get_settings
         settings = get_settings()
 
-        if not settings.groq_api_key:
+        if not settings.has_valid_groq_key():
             raise LLMAuthenticationError(
-                "GROQ_API_KEY environment variable is not set."
+                "GROQ_API_KEY environment variable is not set or still contains a placeholder value."
             )
 
         groq_messages = [
