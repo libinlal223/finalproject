@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import type { AgentRole, AgentTraceEntry } from '../types/api';
+import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface AgentTraceViewerProps {
   trace: AgentTraceEntry[];
@@ -128,7 +129,7 @@ export const AgentTraceViewer: React.FC<AgentTraceViewerProps> = ({ trace }) => 
                       </>
                     ) : (
                       <>
-                        {entry.output}
+                        <MarkdownRenderer content={entry.output} />
                         {isLongOutput && (
                           <button
                             type="button"

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import type { DebateRound } from '../types/api';
+import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface DebateRoundsViewerProps {
   rounds: DebateRound[];
@@ -95,7 +96,7 @@ export const DebateRoundsViewer: React.FC<DebateRoundsViewerProps> = ({ rounds }
             </div>
             <div className="executor-card-body">
               <div className="answer-prose">
-                {currentRound.executor_a_answer}
+                <MarkdownRenderer content={currentRound.executor_a_answer} />
               </div>
               {currentRound.executor_a_notes && (
                 <div className="executor-revision-notes" data-testid="executor-a-notes">
@@ -117,7 +118,7 @@ export const DebateRoundsViewer: React.FC<DebateRoundsViewerProps> = ({ rounds }
             </div>
             <div className="executor-card-body">
               <div className="answer-prose">
-                {currentRound.executor_b_answer}
+                <MarkdownRenderer content={currentRound.executor_b_answer} />
               </div>
               {currentRound.executor_b_notes && (
                 <div className="executor-revision-notes" data-testid="executor-b-notes">
@@ -150,7 +151,7 @@ export const DebateRoundsViewer: React.FC<DebateRoundsViewerProps> = ({ rounds }
             )}
           </div>
           <div className="critic-card-body">
-            <p className="critic-text">{currentRound.critique}</p>
+            <MarkdownRenderer content={currentRound.critique} className="critic-text" />
 
             {/* Structured findings if present */}
             {currentRound.issues && currentRound.issues.length > 0 && (

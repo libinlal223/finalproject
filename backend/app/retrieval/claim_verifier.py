@@ -529,12 +529,21 @@ class ClaimVerificationService:
             )
 
         # 3. Build effective claim evidence bundles
+        # 3. Build effective claim evidence bundles (filtering out off-topic items)
+        from app.retrieval.targeted_retrieval import is_result_topic_relevant
+
         effective_bundles: dict[str, list[EvidenceItem]] = {}
         for c in clean_claims:
             if claim_evidence_map and c in claim_evidence_map:
                 effective_bundles[c] = list(claim_evidence_map[c])
             else:
                 effective_bundles[c] = list(evidence)
+            raw_bundle = (
+                list(claim_evidence_map[c])
+                if claim_evidence_map and c in claim_evidence_map
+                else list(evidence)
+            )
+            effective_bundles[c] = [it for it in raw_bundle if is_result_topic_relevant(c, it)]
 
         # 4. Safe passage extraction if enabled
         passage_limitations: dict[tuple[str, str], str] = {}

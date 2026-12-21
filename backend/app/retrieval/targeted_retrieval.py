@@ -117,7 +117,6 @@ from app.retrieval.relevance import get_source_authority_score, is_result_topic_
 
 
 
-
 async def retrieve_for_claims(
     claims: Sequence[str],
     retrieval_service: EvidenceRetrievalService,

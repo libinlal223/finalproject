@@ -444,10 +444,18 @@ async def test_unsupported_assertions_qualified_in_judge_output():
     assert resp.status == DebateStatus.COMPLETED
     assert resp.final_answer is not None
 
-    # Final answer must NOT contain the assertions without qualification
+    # Original Judge prose must be preserved without inline sentence-level tag injection
+    assert "[Unverified / Inconclusive:" not in resp.final_answer
+    assert "[Contradicted by evidence:" not in resp.final_answer
     assert "99.4%" in resp.final_answer
-    assert "[Unverified / Inconclusive:" in resp.final_answer
-    assert "[Contradicted by evidence:" in resp.final_answer
+
+    # Verification results are stored separately in verification_report & unresolved_uncertainties
+    assert resp.verification_report is not None
+    assert len(resp.verification_report.results) == 2
+    assert resp.verification_report.results[0].claim_id == "CLAIM-1"
+    assert resp.verification_report.results[0].status == ClaimStatus.INSUFFICIENT_EVIDENCE
+    assert resp.verification_report.results[1].claim_id == "CLAIM-2"
+    assert resp.verification_report.results[1].status == ClaimStatus.CONTRADICTED
 
     # Both must appear in unresolved_uncertainties
     assert any("CLAIM-1" in unc or "99.4%" in unc for unc in resp.unresolved_uncertainties)
@@ -522,10 +530,153 @@ async def test_protection_works_on_fallback_output():
     assert resp.final_answer is not None
     assert "[UNADJUDICATED FALLBACK CANDIDATE - NOT VERIFIED]" in resp.final_answer
 
-    # Inside the candidate body, assertions must be qualified
-    assert "[Unverified / Inconclusive:" in resp.final_answer
-    assert "[Contradicted by evidence:" in resp.final_answer
+    # Candidate body must remain readable without inline sentence-level tag injection
+    assert "[Unverified / Inconclusive:" not in resp.final_answer
+    assert "[Contradicted by evidence:" not in resp.final_answer
 
     # Prominent disclosure must be present at bottom
     assert "[UNVERIFIED / INCONCLUSIVE CLAIMS DISCLOSURE]:" in resp.final_answer
     assert "[CONTRADICTED CLAIMS DISCLOSURE]:" in resp.final_answer
+
+
+@pytest.mark.asyncio
+async def test_final_answer_preserves_formatting_and_deduplicates_not_checked_warnings():
+    """
+    1. Judge output remains completely unchanged after claim verification.
+    2. Repeated NOT_CHECKED retrieval failures are consolidated once in
+       unresolved_uncertainties and never mislabeled as inconclusive.
+    """
+    original_judge_answer = (
+        "### Apollo 11 Touchdown Overview\n\n"
+        "The Lunar Module Eagle touched down on July 20, 1969 at 20:17:40 UTC.\n\n"
+        "Neil Armstrong stepped onto the lunar surface on July 21, 1969 at 02:56:15 UTC."
+    )
+    verifications = [
+        ClaimVerificationResult(
+            claim_id="CLAIM-1",
+            claim_text="Eagle touched down at 20:17:40 UTC",
+            status=ClaimStatus.NOT_CHECKED,
+            explanation="Claim could not be verified due to search provider timeout.",
+            evidence=[],
+        ),
+        ClaimVerificationResult(
+            claim_id="CLAIM-2",
+            claim_text="Armstrong stepped onto the surface at 02:56:15 UTC",
+            status=ClaimStatus.NOT_CHECKED,
+            explanation="Claim could not be verified due to search provider timeout.",
+            evidence=[],
+        ),
+    ]
+    qualified_answer, uncertainties = DebateOrchestrator._enforce_grounding_in_answer(
+        text=original_judge_answer,
+        verifications=verifications,
+        unresolved_uncertainties=[],
+    )
+
+    assert qualified_answer == original_judge_answer
+    assert len(uncertainties) == 1
+    assert "CLAIM-1, CLAIM-2" in uncertainties[0]
+    assert "(not_checked)" in uncertainties[0]
+    assert "inconclusive" not in uncertainties[0].lower()
+
+
+@pytest.mark.asyncio
+async def test_five_claims_produce_five_separate_records_without_cross_contamination():
+    """
+    Five claims produce five separate ClaimVerificationResult records, and one
+    claim's warning/explanation cannot contaminate another claim's text.
+    """
+    claims = [
+        "Claim alpha date",
+        "Claim beta timestamp",
+        "Claim gamma conversion",
+        "Claim delta interval",
+        "Claim epsilon transcript",
+    ]
+    mock_client = AsyncMock()
+    mock_client.complete.return_value = LLMResponse(
+        content=json.dumps({
+            "results": [
+                {
+                    "claim": "Claim alpha date",
+                    "status": "supported",
+                    "evidence_refs": ["https://www.nasa.gov/apollo-11"],
+                    "explanation": "Supported by NASA mission summary.",
+                    "uncertainty": None,
+                },
+                {
+                    "claim": "Claim beta timestamp",
+                    "status": "insufficient_evidence",
+                    "evidence_refs": [],
+                    "explanation": "Exact seconds missing from summary.",
+                    "uncertainty": "Seconds unconfirmed.",
+                },
+                {
+                    "claim": "Claim gamma conversion",
+                    "status": "supported",
+                    "evidence_refs": ["https://www.nasa.gov/apollo-11"],
+                    "explanation": "Timezone offset confirmed.",
+                    "uncertainty": None,
+                },
+                {
+                    "claim": "Claim delta interval",
+                    "status": "contradicted",
+                    "evidence_refs": ["https://www.nasa.gov/apollo-11"],
+                    "explanation": "Interval arithmetic contradicted.",
+                    "uncertainty": None,
+                },
+                {
+                    "claim": "Claim epsilon transcript",
+                    "status": "insufficient_evidence",
+                    "evidence_refs": [],
+                    "explanation": "Transcript excerpt not retrieved.",
+                    "uncertainty": "Transcript unavailable.",
+                },
+            ]
+        }),
+        model_id="m",
+        provider="p",
+        latency_ms=1.0,
+    )
+    nasa_ev = EvidenceItem(
+        title="Apollo 11 Mission Overview",
+        url="https://www.nasa.gov/apollo-11",
+        snippet="Apollo 11 landed on the Moon on July 20, 1969.",
+    )
+    svc = ClaimVerificationService(llm_client=mock_client)
+    report = await svc.verify_claims(
+        claims=claims,
+        evidence=[nasa_ev],
+        claim_evidence_map={c: [nasa_ev] for c in claims},
+    )
+
+    assert len(report.results) == 5
+    assert [r.claim_id for r in report.results] == ["CLAIM-1", "CLAIM-2", "CLAIM-3", "CLAIM-4", "CLAIM-5"]
+    assert [r.claim_text for r in report.results] == claims
+    assert "Exact seconds missing" not in report.results[0].explanation
+    assert "Transcript excerpt" not in report.results[1].explanation
+
+
+@pytest.mark.asyncio
+async def test_irrelevant_football_evidence_excluded_from_apollo_claims():
+    """
+    Irrelevant football / high school athletics evidence (including 'Eagle' or
+    'touchdown' sports articles) must never be associated with Apollo 11 claims.
+    """
+    from app.retrieval.targeted_retrieval import is_result_topic_relevant
+
+    football_item = EvidenceItem(
+        title="Eagle High School Football Box Score",
+        url="https://www.maxpreps.com/eagle-high-football",
+        snippet="The quarterback threw a 40-yard touchdown pass in the varsity playoff game.",
+    )
+    atomic_claim = "The touchdown occurred at 20:17:40 UTC on July 20, 1969."
+    assert is_result_topic_relevant(atomic_claim, football_item) is False
+
+    svc = ClaimVerificationService(llm_client=AsyncMock())
+    report = await svc.verify_claims(
+        claims=[atomic_claim],
+        evidence=[football_item],
+    )
+    assert report.results[0].status == ClaimStatus.INSUFFICIENT_EVIDENCE
+    assert report.results[0].evidence == []
