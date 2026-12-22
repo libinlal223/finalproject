@@ -63,6 +63,37 @@ export interface AgentTraceEntry {
   unresolved_issues: string[];
   timestamp: string;
   duration_ms?: number | null;
+  provider?: string | null;
+  model_id?: string | null;
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  total_tokens?: number | null;
+  usage_status?: 'available' | 'unavailable' | null;
+}
+
+export interface AgentTelemetryEntry {
+  step: string;
+  round_number: number;
+  provider: string;
+  model_id: string;
+  duration_ms?: number | null;
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  total_tokens?: number | null;
+  usage_status: 'available' | 'unavailable';
+}
+
+export interface QueryTelemetry {
+  total_duration_ms?: number | null;
+  api_calls_made: number;
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  total_tokens?: number | null;
+  usage_status: 'available' | 'partial' | 'unavailable';
+  unavailable_steps: number;
+  providers_used: string[];
+  models_used: string[];
+  steps: AgentTelemetryEntry[];
 }
 
 export interface QueryRequest {
@@ -130,6 +161,7 @@ export interface QueryResponse {
   unresolved_uncertainties?: string[];
   error_message?: string | null;
   total_duration_ms?: number | null;
+  telemetry?: QueryTelemetry | null;
 }
 
 export interface ErrorDetail {
@@ -144,5 +176,50 @@ export interface HealthResponse {
   environment: string;
   timestamp: string;
   llm_provider: string;
+  active_providers?: string[];
   llm_key_present: boolean;
+}
+
+// ─── Live SSE Streaming Types ─────────────────────────────────────────────────
+
+export type AgentExecutionState = 'waiting' | 'running' | 'completed' | 'failed' | 'skipped';
+
+export interface DebateStreamEvent {
+  event: string;
+  timestamp: string;
+  agent?: string | null;
+  round_number?: number | null;
+  status: string;
+  duration_ms?: number | null;
+  summary?: string | null;
+  output?: string | null;
+  data?: Record<string, unknown> | null;
+}
+
+export interface LiveStepStatus {
+  state: AgentExecutionState;
+  durationMs?: number | null;
+  summary?: string | null;
+  output?: string | null;
+}
+
+export interface LiveDebateState {
+  startedAtMs: number;
+  currentStage: string;
+  currentRound: number;
+  maxRounds: number;
+  subtasks: string[];
+  steps: {
+    planner: LiveStepStatus;
+    executor_a: LiveStepStatus;
+    executor_b: LiveStepStatus;
+    retrieval: LiveStepStatus;
+    claim_verifier: LiveStepStatus;
+    critic: LiveStepStatus;
+    judge: LiveStepStatus;
+  };
+  sources: EvidenceItem[];
+  verificationReport?: ClaimVerificationReport | null;
+  rounds: DebateRound[];
+  telemetry?: QueryTelemetry | null;
 }

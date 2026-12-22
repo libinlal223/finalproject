@@ -15,7 +15,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from app.config import get_settings
-from app.models.schemas import HealthResponse
+from app.models.schemas import AgentRole, HealthResponse
 
 router = APIRouter()
 
@@ -37,11 +37,24 @@ _APP_VERSION = "0.1.0"
 async def health_check() -> HealthResponse:
     """Return service health information."""
     settings = get_settings()
+    active_providers = list(
+        dict.fromkeys(
+            settings.get_agent_provider(role)
+            for role in (
+                AgentRole.PLANNER,
+                AgentRole.EXECUTOR_A,
+                AgentRole.EXECUTOR_B,
+                AgentRole.CRITIC,
+                AgentRole.JUDGE,
+            )
+        )
+    )
 
     return HealthResponse(
         status="ok",
         version=_APP_VERSION,
         environment=settings.app_env.value,
         llm_provider=settings.llm_provider.value,
+        active_providers=active_providers,
         llm_key_present=settings.active_key_present(),
     )

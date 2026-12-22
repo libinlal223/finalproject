@@ -6,6 +6,7 @@ import type { QueryResponse } from './types/api';
 
 vi.mock('./services/api', () => ({
   submitQuery: vi.fn(),
+  streamQuery: vi.fn(),
   checkHealth: vi.fn().mockResolvedValue({
     status: 'ok',
     version: '0.1.0',
@@ -81,10 +82,20 @@ describe('App Component Integration', () => {
     });
   });
 
-  it('submits query and displays loading indicator, followed by final answer', async () => {
-    vi.mocked(api.submitQuery).mockImplementation(
-      () =>
+  it('submits query and displays live streaming indicator, followed by final answer', async () => {
+    vi.mocked(api.streamQuery).mockImplementation(
+      (_req, onEvent) =>
         new Promise((resolve) => {
+          onEvent({
+            event: 'planner_completed',
+            timestamp: '2026-10-16T08:00:01Z',
+            agent: 'planner',
+            round_number: 0,
+            status: 'completed',
+            duration_ms: 120,
+            summary: 'Decomposed into 2 subtasks',
+            data: { subtasks: ['Subtask 1: Define monetary velocity'] },
+          });
           setTimeout(() => resolve(mockSuccessResponse), 50);
         }),
     );
@@ -97,10 +108,11 @@ describe('App Component Integration', () => {
     const submitBtn = screen.getByRole('button', { name: /Start Multi-Agent Debate/i });
     fireEvent.click(submitBtn);
 
-    // Should display loading indicator
+    // Should display live execution panel and planner subtask immediately
     expect(
       screen.getByText(/Orchestrating Adversarial Collaborative Debate/i),
     ).toBeInTheDocument();
+    expect(screen.getByTestId('live-subtasks')).toBeInTheDocument();
 
     // Await response rendering
     await waitFor(() => {
@@ -113,7 +125,7 @@ describe('App Component Integration', () => {
   });
 
   it('switches between navigation tabs (Rounds, Trace, Evidence)', async () => {
-    vi.mocked(api.submitQuery).mockResolvedValue(mockSuccessResponse);
+    vi.mocked(api.streamQuery).mockResolvedValue(mockSuccessResponse);
 
     render(<App />);
 
@@ -138,8 +150,8 @@ describe('App Component Integration', () => {
     expect(screen.getByText(/Central Bank Review 2026/i)).toBeInTheDocument();
   });
 
-  it('displays ErrorMessage when submitQuery rejects, and allows retry', async () => {
-    vi.mocked(api.submitQuery).mockRejectedValueOnce(
+  it('displays ErrorMessage when streamQuery rejects, and allows retry', async () => {
+    vi.mocked(api.streamQuery).mockRejectedValueOnce(
       new api.ApiError('Connection refused to backend', 0, 'network_error'),
     );
 
@@ -156,7 +168,7 @@ describe('App Component Integration', () => {
     });
 
     // Test retry
-    vi.mocked(api.submitQuery).mockResolvedValueOnce(mockSuccessResponse);
+    vi.mocked(api.streamQuery).mockResolvedValueOnce(mockSuccessResponse);
     const retryBtn = screen.getByRole('button', { name: /Retry/i });
     fireEvent.click(retryBtn);
 
@@ -166,7 +178,7 @@ describe('App Component Integration', () => {
   });
 
   it('allows starting a new question from results banner', async () => {
-    vi.mocked(api.submitQuery).mockResolvedValue(mockSuccessResponse);
+    vi.mocked(api.streamQuery).mockResolvedValue(mockSuccessResponse);
 
     render(<App />);
 

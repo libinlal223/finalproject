@@ -76,6 +76,7 @@ class TestHealthEndpoint:
         assert response.status_code == 200
         body = response.json()
         assert body["llm_provider"] == "groq"
+        assert body["active_providers"] == ["groq", "gemini"]
         assert body["llm_key_present"] is False
 
     async def test_health_gemini_without_key_reports_missing(self, monkeypatch):

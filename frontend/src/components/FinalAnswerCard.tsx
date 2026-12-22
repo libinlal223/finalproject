@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import type { ClaimVerificationReport, DebateStatus } from '../types/api';
+import type { ClaimVerificationReport, DebateStatus, QueryTelemetry } from '../types/api';
 
 interface FinalAnswerCardProps {
   finalAnswer: string | null;
@@ -10,6 +10,7 @@ interface FinalAnswerCardProps {
   unresolvedUncertainties?: string[];
   totalDurationMs?: number | null;
   verificationReport?: ClaimVerificationReport | null;
+  telemetry?: QueryTelemetry | null;
   onReset: () => void;
 }
 
@@ -22,6 +23,7 @@ export const FinalAnswerCard: React.FC<FinalAnswerCardProps> = ({
   unresolvedUncertainties,
   totalDurationMs,
   verificationReport,
+  telemetry,
   onReset,
 }) => {
   const [copied, setCopied] = useState(false);
@@ -235,6 +237,52 @@ export const FinalAnswerCard: React.FC<FinalAnswerCardProps> = ({
           </div>
         )}
       </div>
+
+      {telemetry && (
+        <div
+          className="telemetry-summary-bar"
+          data-testid="query-telemetry"
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: '12px',
+            padding: '10px 14px',
+            marginBottom: '14px',
+            borderRadius: '8px',
+            background: 'rgba(148, 163, 184, 0.08)',
+            border: '1px solid rgba(148, 163, 184, 0.2)',
+            fontSize: '0.82rem',
+            color: '#CBD5E1',
+          }}
+        >
+          <span>
+            <strong>API Calls:</strong> {telemetry.api_calls_made}
+          </span>
+          <span>
+            <strong>Duration:</strong>{' '}
+            {(telemetry.total_duration_ms ?? totalDurationMs) != null
+              ? `${((telemetry.total_duration_ms ?? totalDurationMs ?? 0) / 1000).toFixed(1)}s`
+              : 'Unavailable'}
+          </span>
+          <span>
+            <strong>Tokens:</strong>{' '}
+            {telemetry.usage_status === 'unavailable' || telemetry.total_tokens == null
+              ? 'Unavailable'
+              : `${telemetry.total_tokens} (in: ${telemetry.prompt_tokens ?? 0}, out: ${telemetry.completion_tokens ?? 0})${telemetry.usage_status === 'partial' ? ' [partial]' : ''
+              }`}
+          </span>
+          {telemetry.providers_used.length > 0 && (
+            <span>
+              <strong>Providers:</strong> {telemetry.providers_used.join(', ')}
+            </span>
+          )}
+          {telemetry.models_used.length > 0 && (
+            <span>
+              <strong>Models:</strong> {telemetry.models_used.join(', ')}
+            </span>
+          )}
+        </div>
+      )}
 
       {verdictSummary && (
         <div className="verdict-summary-callout" data-testid="verdict-summary">

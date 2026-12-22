@@ -45,6 +45,38 @@ from app.llm.base import (
 
 logger = logging.getLogger(__name__)
 
+# Persistent AsyncGroq client pool keyed by (AsyncGroq_cls_id, api_key, timeout_seconds)
+_GROQ_CLIENT_CACHE: dict[tuple[int, str, float], object] = {}
+
+
+def _get_or_create_groq_client(async_groq_cls, api_key: str, timeout_seconds: float):
+    """Return a cached AsyncGroq client for the given class, API key, and timeout."""
+    cache_key = (id(async_groq_cls), api_key, float(timeout_seconds))
+    client = _GROQ_CLIENT_CACHE.get(cache_key)
+    if client is None:
+        client = async_groq_cls(
+            api_key=api_key,
+            timeout=float(timeout_seconds),
+            max_retries=0,  # we handle retries via tenacity
+        )
+        _GROQ_CLIENT_CACHE[cache_key] = client
+    return client
+
+
+async def close_groq_clients() -> None:
+    """Close and clear all cached AsyncGroq clients on application shutdown."""
+    clients = list(_GROQ_CLIENT_CACHE.values())
+    _GROQ_CLIENT_CACHE.clear()
+    for client in clients:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            try:
+                res = close_fn()
+                if hasattr(res, "__await__"):
+                    await res
+            except Exception:
+                pass
+
 # Default model — verified against https://console.groq.com/docs/models
 _GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
 
@@ -315,10 +347,10 @@ class GroqLLMClient(BaseLLMClient):
 
         t_start = time.monotonic()
         try:
-            client = AsyncGroq(
-                api_key=settings.groq_api_key,
-                timeout=float(self._config.timeout_seconds),
-                max_retries=0,  # we handle retries via tenacity
+            client = _get_or_create_groq_client(
+                AsyncGroq,
+                settings.groq_api_key,
+                float(self._config.timeout_seconds),
             )
             create_kwargs: dict = {
                 "model": model_id,

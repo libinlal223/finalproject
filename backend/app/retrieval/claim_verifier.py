@@ -190,6 +190,7 @@ class ClaimVerificationService:
         '  "summary": "Concise overall summary of the claim verification findings",\n'
         '  "evidence_count": 2\n'
         "}\n\n"
+        "Keep each 'explanation' concise (1-2 sentences, <= 220 characters) and 'uncertainty' brief (<= 150 characters or null).\n"
         "Ensure the JSON is strictly valid. Do not include markdown code fences or conversational text."
     )
 
@@ -198,7 +199,7 @@ class ClaimVerificationService:
         llm_client: BaseLLMClient | None = None,
         config: LLMConfig | None = None,
     ) -> None:
-        self._config = config or LLMConfig(temperature=0.1, max_tokens=1024)
+        self._config = config or LLMConfig(temperature=0.1, max_tokens=1536, json_mode=True)
         if llm_client is not None:
             self._client = llm_client
         else:
@@ -463,6 +464,7 @@ class ClaimVerificationService:
             Optional httpx.AsyncClient for passage extraction.
         """
         actual_evidence_count = len(evidence)
+        self.last_llm_response = None
         clean_claims = [c.strip() for c in claims if c and c.strip()]
         if not clean_claims:
             return ClaimVerificationReport(
@@ -681,7 +683,9 @@ class ClaimVerificationService:
                 messages,
                 max_tokens=self._config.max_tokens,
                 temperature=self._config.temperature,
+                json_mode=True,
             )
+            self.last_llm_response = response
         except LLMError:
             raise
         except Exception as exc:

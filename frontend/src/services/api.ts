@@ -1,4 +1,4 @@
-import type { HealthResponse, QueryRequest, QueryResponse, ErrorDetail } from '../types/api';
+import type { DebateStreamEvent, HealthResponse, QueryRequest, QueryResponse, ErrorDetail } from '../types/api';
 
 const DEFAULT_API_BASE = 'http://localhost:8000';
 
@@ -73,6 +73,125 @@ export async function submitQuery(
   }
 
   return data as QueryResponse;
+}
+
+/**
+ * Stream a multi-agent debate query via Server-Sent Events (POST /api/query/stream).
+ */
+export async function streamQuery(
+  request: QueryRequest,
+  onEvent: (event: DebateStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<QueryResponse> {
+  const baseUrl = getApiBaseUrl();
+  const endpoint = `${baseUrl}/api/query/stream`;
+
+  let response: Response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify(request),
+      signal,
+    });
+  } catch (err: unknown) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError('Request was aborted.', 0, 'aborted');
+    }
+    const msg = err instanceof Error ? err.message : 'Network request failed';
+    throw new ApiError(
+      `Unable to connect to VADER backend at ${baseUrl}. Ensure backend is running. (${msg})`,
+      0,
+      'network_error',
+    );
+  }
+
+  if (!response.ok) {
+    let errorMessage = `Request failed with status ${response.status}`;
+    let errorCode = `http_${response.status}`;
+    let details: Record<string, unknown> | null | undefined;
+    try {
+      const payload = (await response.json()) as Partial<ErrorDetail>;
+      errorMessage = payload.message || errorMessage;
+      errorCode = payload.error || errorCode;
+      details = payload.details;
+    } catch {
+      /* ignore non-json error */
+    }
+    throw new ApiError(errorMessage, response.status, errorCode, details);
+  }
+
+  if (!response.body) {
+    throw new ApiError('Streaming response body is unavailable.', response.status, 'stream_unavailable');
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalResponse: QueryResponse | null = null;
+  let streamError: string | null = null;
+
+  const processFrame = (frame: string) => {
+    const lines = frame.split(/\r?\n/);
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (!line || line.startsWith(':')) continue; // skip comments / heartbeats
+      if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+
+    const parsed = JSON.parse(dataLines.join('\n')) as DebateStreamEvent;
+    onEvent(parsed);
+
+    if (parsed.event === 'query_completed' && parsed.data?.response) {
+      finalResponse = parsed.data.response as QueryResponse;
+    } else if (parsed.event === 'query_error') {
+      if (parsed.data?.response) {
+        finalResponse = parsed.data.response as QueryResponse;
+      } else {
+        streamError = (parsed.data?.error_message as string) || parsed.summary || 'Debate stream error.';
+      }
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() || '';
+      for (const frame of frames) {
+        if (frame.trim()) {
+          processFrame(frame);
+        }
+      }
+    }
+    if (buffer.trim()) {
+      processFrame(buffer);
+    }
+  } catch (err: unknown) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError('Request was aborted.', 0, 'aborted');
+    }
+    if (err instanceof ApiError) throw err;
+    const msg = err instanceof Error ? err.message : 'Stream interrupted';
+    throw new ApiError(`Live stream interrupted: ${msg}`, 0, 'stream_error');
+  }
+
+  if (streamError) {
+    throw new ApiError(streamError, 500, 'stream_error');
+  }
+  if (!finalResponse) {
+    throw new ApiError('Stream ended before final debate response arrived.', 500, 'incomplete_stream');
+  }
+  return finalResponse;
 }
 
 /**

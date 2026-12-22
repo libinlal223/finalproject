@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 import time
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -40,28 +41,132 @@ logger = logging.getLogger(__name__)
 _MAX_SNIPPET_LENGTH = 1000
 
 
+class DDGCircuitBreaker:
+    """
+    Thread-safe circuit breaker for DuckDuckGo endpoints.
+
+    - Opens immediately on explicit rate limits (HTTP 202 / 429).
+    - Opens after `failure_threshold` consecutive qualifying timeout/network failures
+      (never on a single transient non-rate-limit failure).
+    - Allows only a single half-open probe after `cooldown_seconds` so concurrent
+      requests never flood DDG during transition.
+    """
+
+    def __init__(
+        self,
+        cooldown_seconds: float = 90.0,
+        failure_threshold: int = 2,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.cooldown_seconds = max(1.0, float(cooldown_seconds))
+        self.failure_threshold = max(1, int(failure_threshold))
+        self._consecutive_failures = 0
+        self._opened_at: float | None = None
+        self._probe_in_flight = False
+        self.ddg_attempts = 0
+        self.ddg_failures = 0
+        self.ddg_skipped_open = 0
+
+    def allow_ddg(self) -> tuple[bool, bool]:
+        """
+        Check whether a DDG attempt is permitted.
+
+        Returns
+        -------
+        tuple[bool, bool]
+            (allowed, is_probe)
+        """
+        now = time.monotonic()
+        with self._lock:
+            if self._opened_at is None:
+                self.ddg_attempts += 1
+                return True, False
+
+            elapsed = now - self._opened_at
+            if elapsed < self.cooldown_seconds:
+                self.ddg_skipped_open += 1
+                return False, False
+
+            # Cooldown expired: allow exactly one concurrent half-open probe
+            if not self._probe_in_flight:
+                self._probe_in_flight = True
+                self.ddg_attempts += 1
+                return True, True
+
+            self.ddg_skipped_open += 1
+            return False, False
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._consecutive_failures = 0
+            self._opened_at = None
+            self._probe_in_flight = False
+
+    def record_failure(self, *, rate_limited: bool = False, is_probe: bool = False) -> bool:
+        """
+        Record a qualifying DDG failure. Returns True if the circuit is now open.
+        """
+        now = time.monotonic()
+        with self._lock:
+            self.ddg_failures += 1
+            self._consecutive_failures += 1
+            if rate_limited or is_probe or self._consecutive_failures >= self.failure_threshold:
+                self._opened_at = now
+                self._probe_in_flight = False
+                return True
+            self._probe_in_flight = False
+            return False
+
+    def is_open(self) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            if self._opened_at is None:
+                return False
+            return (now - self._opened_at) < self.cooldown_seconds
+
+
 class DuckDuckGoSearchProvider(BaseSearchProvider):
     """
-    Asynchronous DuckDuckGo search provider with layered fallback strategies.
+    Asynchronous DuckDuckGo search provider with layered fallback strategies
+    and a bounded, concurrency-safe circuit breaker.
     """
+
+    def __init__(self, config=None, circuit_breaker: DDGCircuitBreaker | None = None) -> None:
+        super().__init__(config)
+        extra = self._config.extra or {}
+        cooldown = float(extra.get("ddg_circuit_cooldown_seconds", 90.0))
+        threshold = int(extra.get("ddg_circuit_failure_threshold", 2))
+        self._circuit = circuit_breaker or DDGCircuitBreaker(
+            cooldown_seconds=cooldown,
+            failure_threshold=threshold,
+        )
+
+    @property
+    def circuit_breaker(self) -> DDGCircuitBreaker:
+        return self._circuit
 
     def provider_name(self) -> str:
         return "ddg"
 
     def _sync_search(self, query: str, max_results: int) -> list[dict]:
-        """Perform the search with deadline-budgeted fallbacks so DDG timeouts never starve open-reference fallback."""
-        deadline = time.monotonic() + max(2.0, float(self._config.timeout_seconds) - 0.5)
-        reserve_wiki_sec = 2.5
+        """Perform the search with a tight DDG budget (~2.5s) and circuit-breaker failover to Wikipedia/NASA."""
+        now = time.monotonic()
+        deadline = now + max(2.0, float(self._config.timeout_seconds) - 0.5)
+        ddg_deadline = min(deadline - 2.0, now + min(2.5, max(1.0, float(self._config.timeout_seconds) * 0.35)))
 
         def _ddg_budget() -> float:
-            return deadline - time.monotonic() - reserve_wiki_sec
+            return ddg_deadline - time.monotonic()
+
+        ddg_rate_limited = False
+        ddg_allowed, is_probe = self._circuit.allow_ddg()
+        ddg_had_qualifying_failure = False
 
         # 1. Primary DDGS text search
-        if _ddg_budget() >= 1.0:
+        if ddg_allowed and _ddg_budget() >= 0.8:
             try:
                 from duckduckgo_search import DDGS
 
-                timeout_sec = max(1, min(3, int(_ddg_budget())))
+                timeout_sec = max(1, min(2, int(_ddg_budget() + 0.5)))
                 with DDGS(timeout=timeout_sec) as ddgs:
                     results = ddgs.text(
                         keywords=query,
@@ -69,12 +174,22 @@ class DuckDuckGoSearchProvider(BaseSearchProvider):
                         safesearch="moderate" if self._config.safe_search else "off",
                     )
                     if results:
+                        self._circuit.record_success()
                         return list(results)
             except Exception as exc:
-                self._logger.debug("Primary DDGS text search unavailable (%s); attempting direct HTML endpoint.", exc)
+                err_lower = str(exc).lower()
+                if "202" in err_lower or "ratelimit" in err_lower or "rate limit" in err_lower:
+                    ddg_rate_limited = True
+                    ddg_had_qualifying_failure = True
+                    self._circuit.record_failure(rate_limited=True, is_probe=is_probe)
+                    self._logger.debug("Primary DDGS rate-limited (%s); circuit opened.", exc)
+                else:
+                    if "timeout" in err_lower or "timed out" in err_lower or isinstance(exc, TimeoutError):
+                        ddg_had_qualifying_failure = True
+                    self._logger.debug("Primary DDGS text search unavailable (%s); attempting direct HTML endpoint.", exc)
 
         # 2. Resilient Direct HTML query to https://html.duckduckgo.com/html/
-        if _ddg_budget() >= 1.2:
+        if ddg_allowed and not ddg_rate_limited and _ddg_budget() >= 0.8:
             try:
                 import httpx
                 from lxml.html import document_fromstring
@@ -84,10 +199,15 @@ class DuckDuckGoSearchProvider(BaseSearchProvider):
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Referer": "https://html.duckduckgo.com/",
                 }
-                req_timeout = min(2.5, _ddg_budget())
+                req_timeout = min(1.5, _ddg_budget())
                 with httpx.Client(headers=headers, timeout=req_timeout, follow_redirects=True) as client:
                     r = client.post("https://html.duckduckgo.com/html/", data={"q": query, "b": "", "kl": "wt-wt"})
-                    if r.status_code == 200:
+                    if r.status_code in (202, 429):
+                        ddg_rate_limited = True
+                        ddg_had_qualifying_failure = True
+                        self._circuit.record_failure(rate_limited=True, is_probe=is_probe)
+                        self._logger.debug("Direct DDG HTML returned %d; circuit opened.", r.status_code)
+                    elif r.status_code == 200:
                         tree = document_fromstring(r.content)
                         results = []
                         for el in tree.xpath("//div[h2]"):
@@ -108,19 +228,27 @@ class DuckDuckGoSearchProvider(BaseSearchProvider):
                                 if len(results) >= max_results:
                                     break
                         if results:
+                            self._circuit.record_success()
                             return results
             except Exception as exc:
+                err_lower = str(exc).lower()
+                if "timeout" in err_lower or "timed out" in err_lower or isinstance(exc, TimeoutError):
+                    ddg_had_qualifying_failure = True
                 self._logger.debug("Direct DDG HTML search failed (%s); attempting reference fallback.", exc)
 
         # 3. DuckDuckGo Instant Answer / Topic API
-        if _ddg_budget() >= 1.2:
+        if ddg_allowed and not ddg_rate_limited and _ddg_budget() >= 0.8:
             try:
                 import httpx
 
-                req_timeout = min(2.0, _ddg_budget())
+                req_timeout = min(1.2, _ddg_budget())
                 with httpx.Client(timeout=req_timeout) as client:
                     resp = client.get("https://api.duckduckgo.com/", params={"q": query, "format": "json"})
-                    if resp.status_code == 200:
+                    if resp.status_code in (202, 429):
+                        ddg_rate_limited = True
+                        ddg_had_qualifying_failure = True
+                        self._circuit.record_failure(rate_limited=True, is_probe=is_probe)
+                    elif resp.status_code == 200:
                         data = resp.json()
                         results = []
                         if data.get("AbstractURL") and data.get("AbstractText"):
@@ -139,9 +267,16 @@ class DuckDuckGoSearchProvider(BaseSearchProvider):
                                 if len(results) >= max_results:
                                     break
                         if results:
+                            self._circuit.record_success()
                             return results
             except Exception as exc:
+                err_lower = str(exc).lower()
+                if "timeout" in err_lower or "timed out" in err_lower or isinstance(exc, TimeoutError):
+                    ddg_had_qualifying_failure = True
                 self._logger.debug("DuckDuckGo Instant Answer API failed (%s); attempting encyclopedic search.", exc)
+
+        if ddg_allowed and not ddg_rate_limited and ddg_had_qualifying_failure:
+            self._circuit.record_failure(rate_limited=False, is_probe=is_probe)
 
         # 4. Authoritative open reference search via Wikipedia API
         wiki_remaining = deadline - time.monotonic()
@@ -193,11 +328,12 @@ class DuckDuckGoSearchProvider(BaseSearchProvider):
                 self._logger.debug("Encyclopedic fallback search failed: %s", exc)
 
         # 5. Authoritative NASA mission documentation search (for space/Apollo queries)
-        if any(term in query.lower() for term in ("apollo", "nasa", "moon landing", "lunar")):
+        nasa_remaining = deadline - time.monotonic()
+        if nasa_remaining >= 0.8 and any(term in query.lower() for term in ("apollo", "nasa", "moon landing", "lunar")):
             try:
                 import httpx
                 nasa_q = "Apollo 11 lunar landing" if "apollo 11" in query.lower() else query
-                with httpx.Client(timeout=4.0) as client:
+                with httpx.Client(timeout=min(2.5, nasa_remaining)) as client:
                     resp = client.get("https://images-api.nasa.gov/search", params={"q": nasa_q, "media_type": "image"})
                     if resp.status_code == 200:
                         data = resp.json()

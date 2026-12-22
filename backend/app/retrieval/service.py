@@ -56,6 +56,10 @@ class EvidenceRetrievalService:
         self._config = config or SearchConfig(
             max_results=settings.search_max_results,
             timeout_seconds=settings.search_timeout_seconds,
+            extra={
+                "ddg_circuit_cooldown_seconds": settings.ddg_circuit_cooldown_seconds,
+                "ddg_circuit_failure_threshold": settings.ddg_circuit_failure_threshold,
+            },
         )
 
         if provider is not None:

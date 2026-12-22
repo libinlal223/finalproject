@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from typing import Any
 
@@ -43,6 +44,52 @@ from app.llm.base import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Thread-safe cache for Gemini SDK configuration and GenerativeModel instances
+_GEMINI_LOCK = threading.Lock()
+_configured_gemini_state: tuple[int, str] | None = None
+_GEMINI_MODEL_CACHE: dict[tuple[int, str, str, str, tuple[tuple[str, Any], ...]], Any] = {}
+
+
+def _get_or_create_gemini_model(
+    genai_mod: Any,
+    api_key: str,
+    model_id: str,
+    system_content: str,
+    gen_kwargs: dict[str, Any],
+    gen_config: Any,
+) -> Any:
+    """Configure Gemini once per API key and reuse GenerativeModel instances safely."""
+    global _configured_gemini_state
+    configure_id = id(getattr(genai_mod, "configure", genai_mod))
+    model_cls = genai_mod.GenerativeModel
+    kw_key = tuple(sorted(gen_kwargs.items()))
+    cache_key = (id(model_cls), api_key, model_id, system_content, kw_key)
+
+    with _GEMINI_LOCK:
+        if _configured_gemini_state != (configure_id, api_key):
+            genai_mod.configure(api_key=api_key)
+            _configured_gemini_state = (configure_id, api_key)
+
+        model = _GEMINI_MODEL_CACHE.get(cache_key)
+        if model is None:
+            model_kwargs: dict[str, Any] = {
+                "model_name": model_id,
+                "system_instruction": system_content or None,
+            }
+            if gen_config is not None:
+                model_kwargs["generation_config"] = gen_config
+            model = model_cls(**model_kwargs)
+            _GEMINI_MODEL_CACHE[cache_key] = model
+        return model
+
+
+def close_gemini_clients() -> None:
+    """Clear cached Gemini model instances and configuration state on shutdown."""
+    global _configured_gemini_state
+    with _GEMINI_LOCK:
+        _GEMINI_MODEL_CACHE.clear()
+        _configured_gemini_state = None
 
 # Default model — verified against https://ai.google.dev/gemini-api/docs/models
 _GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite"
@@ -213,8 +260,6 @@ class GeminiLLMClient(BaseLLMClient):
                 "GEMINI_API_KEY environment variable is not set or still contains a placeholder value."
             )
 
-        genai.configure(api_key=settings.gemini_api_key)
-
         # Build Gemini message history (system prompt is handled separately)
         history = []
         system_content = self._config.system_prompt or ""
@@ -252,16 +297,16 @@ class GeminiLLMClient(BaseLLMClient):
         elif hasattr(genai, "GenerationConfig"):
             gen_config = genai.GenerationConfig(**gen_kwargs)
 
-        model_kwargs = {
-            "model_name": model_id,
-            "system_instruction": system_content or None,
-        }
-        if gen_config is not None:
-            model_kwargs["generation_config"] = gen_config
-
         t_start = time.monotonic()
         try:
-            model = genai.GenerativeModel(**model_kwargs)
+            model = _get_or_create_gemini_model(
+                genai,
+                settings.gemini_api_key,
+                model_id,
+                system_content,
+                gen_kwargs,
+                gen_config,
+            )
             chat = model.start_chat(history=history)
             try:
                 loop = asyncio.get_running_loop()

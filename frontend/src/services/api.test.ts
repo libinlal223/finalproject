@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { submitQuery, checkHealth, ApiError, getApiBaseUrl } from './api';
+import { submitQuery, streamQuery, checkHealth, ApiError, getApiBaseUrl } from './api';
 import type { QueryResponse, HealthResponse } from '../types/api';
 
 describe('API Service', () => {
@@ -143,3 +143,54 @@ describe('API Service', () => {
     });
   });
 });
+
+
+  describe('streamQuery', () => {
+    it('parses SSE events, ignores heartbeats, and resolves with final QueryResponse', async () => {
+      const mockResponse: QueryResponse = {
+        query: 'SSE test',
+        status: 'completed',
+        rounds_completed: 1,
+        final_answer: 'Final SSE answer.',
+        subtasks: ['Task 1'],
+        debate_rounds: [],
+        trace: [],
+        sources: [],
+      };
+
+      const ssePayload = [
+        ': heartbeat\n\n',
+        'event: planner_completed\ndata: {"event":"planner_completed","timestamp":"2026-10-16T08:00:00Z","agent":"planner","round_number":0,"status":"completed","summary":"Done"}\n\n',
+        `event: query_completed\ndata: ${JSON.stringify({
+          event: 'query_completed',
+          timestamp: '2026-10-16T08:00:05Z',
+          status: 'completed',
+          data: { response: mockResponse },
+        })}\n\n`,
+      ];
+
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          for (const chunk of ssePayload) {
+            controller.enqueue(encoder.encode(chunk));
+          }
+          controller.close();
+        },
+      });
+
+      globalThis.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        body: stream,
+      } as unknown as Response);
+
+      const seenEvents: string[] = [];
+      const result = await streamQuery({ query: 'SSE test' }, (ev) => {
+        seenEvents.push(ev.event);
+      });
+
+      expect(seenEvents).toEqual(['planner_completed', 'query_completed']);
+      expect(result).toEqual(mockResponse);
+    });
+  });

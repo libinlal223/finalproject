@@ -594,3 +594,58 @@ async def test_api_post_query_endpoint_validation_error(client):
     # Query too short (< 3 chars)
     resp2 = await client.post("/api/query", json={"query": "hi"})
     assert resp2.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_token_budget_manager_concurrent_reservations_and_reconciliation():
+    """
+    Concurrent reservations under asyncio.gather must atomically enforce
+    max_tokens and provider_budgets, reconcile actual usage, and track
+    missing usage honestly.
+    """
+    import asyncio
+    from app.orchestrator.orchestrator import TokenBudgetManager
+    from app.llm.base import LLMResponse
+
+    mgr = TokenBudgetManager(
+        max_calls=5,
+        max_tokens=1000,
+        provider_budgets={"groq": 800},
+    )
+
+    # Three concurrent 400-token reservations for groq (limit 800): at most 2 succeed
+    r1, r2, r3 = await asyncio.gather(
+        mgr.reserve("groq", 100, 300),
+        mgr.reserve("groq", 100, 300),
+        mgr.reserve("groq", 100, 300),
+    )
+    granted = [r for r in (r1, r2, r3) if r is not None]
+    assert len(granted) == 2
+    assert mgr.calls_used == 2
+    assert mgr.reserved_tokens == 800
+
+    # Reconcile first with actual usage (180), second with missing usage (0/0)
+    await mgr.reconcile(
+        granted[0],
+        LLMResponse(content="ok", model_id="m", provider="groq", prompt_tokens=100, completion_tokens=80),
+    )
+    await mgr.reconcile(
+        granted[1],
+        LLMResponse(content="ok", model_id="m", provider="groq", prompt_tokens=0, completion_tokens=0),
+    )
+
+    assert mgr.reserved_tokens == 0
+    assert mgr.used_tokens == 180
+    assert mgr.unknown_usage_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_pre_call_token_budget_stops_over_budget_calls():
+    """Orchestrator stops cleanly when llm_max_tokens_per_query is exhausted."""
+    settings = Settings(llm_provider="mock", llm_max_tokens_per_query=1000)
+    orchestrator = DebateOrchestrator(settings=settings)
+    resp = await orchestrator.run_debate("Token budget limit test")
+
+    assert resp.status == DebateStatus.ERROR
+    assert resp.telemetry is not None
+    assert resp.telemetry.api_calls_made < 5

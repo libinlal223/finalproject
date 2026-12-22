@@ -71,6 +71,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     yield  # application is running
 
+    try:
+        from app.llm.groq_adapter import close_groq_clients
+        await close_groq_clients()
+    except Exception:
+        pass
+    try:
+        from app.llm.gemini_adapter import close_gemini_clients
+        close_gemini_clients()
+    except Exception:
+        pass
     logger.info("VADER shutting down.")
 
 

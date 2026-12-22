@@ -66,7 +66,11 @@ class HealthResponse(BaseModel):
         default_factory=lambda: datetime.now(UTC),
         description="UTC timestamp of the health check.",
     )
-    llm_provider: str = Field(description="Active LLM provider name.")
+    llm_provider: str = Field(description="Active default LLM provider name.")
+    active_providers: list[str] = Field(
+        default_factory=list,
+        description="Distinct LLM providers configured across the five agents.",
+    )
     llm_key_present: bool = Field(
         description=(
             "True if the API key for the active LLM provider is configured. "
@@ -516,9 +520,68 @@ class AgentTraceEntry(BaseModel):
         default=None,
         description="Execution duration for this agent step in milliseconds.",
     )
+    provider: str | None = Field(
+        default=None,
+        description="Actual LLM provider used for this step.",
+    )
+    model_id: str | None = Field(
+        default=None,
+        description="Actual model identifier used for this step.",
+    )
+    prompt_tokens: int | None = Field(
+        default=None,
+        description="Prompt tokens reported by the provider, or None when unavailable.",
+    )
+    completion_tokens: int | None = Field(
+        default=None,
+        description="Completion tokens reported by the provider, or None when unavailable.",
+    )
+    total_tokens: int | None = Field(
+        default=None,
+        description="Total tokens reported by the provider, or None when unavailable.",
+    )
+    usage_status: str | None = Field(
+        default=None,
+        description="Token usage availability: 'available' or 'unavailable'.",
+    )
     timestamp: datetime = Field(
         default_factory=lambda: datetime.now(UTC),
     )
+
+
+class AgentTelemetryEntry(BaseModel):
+    """Per-step execution timing, provider/model, and token usage telemetry."""
+
+    step: str = Field(description="Agent or service step name (e.g. 'planner', 'executor_a', 'claim_verifier').")
+    round_number: int = Field(ge=0, default=0)
+    provider: str = Field(description="Actual LLM provider used.")
+    model_id: str = Field(description="Actual model ID used.")
+    duration_ms: float | None = Field(default=None)
+    prompt_tokens: int | None = Field(default=None)
+    completion_tokens: int | None = Field(default=None)
+    total_tokens: int | None = Field(default=None)
+    usage_status: str = Field(
+        default="unavailable",
+        description="'available' when provider returned usage metadata, otherwise 'unavailable'.",
+    )
+
+
+class QueryTelemetry(BaseModel):
+    """Aggregated per-query execution telemetry from actual LLMResponse metadata."""
+
+    total_duration_ms: float | None = Field(default=None)
+    api_calls_made: int = Field(default=0, ge=0)
+    prompt_tokens: int | None = Field(default=None)
+    completion_tokens: int | None = Field(default=None)
+    total_tokens: int | None = Field(default=None)
+    usage_status: str = Field(
+        default="unavailable",
+        description="'available', 'partial', or 'unavailable'.",
+    )
+    unavailable_steps: int = Field(default=0, ge=0)
+    providers_used: list[str] = Field(default_factory=list)
+    models_used: list[str] = Field(default_factory=list)
+    steps: list[AgentTelemetryEntry] = Field(default_factory=list)
 
 
 # ─── Per-debate-round summary ─────────────────────────────────────────────────
@@ -616,6 +679,24 @@ class QueryResponse(BaseModel):
         default=None,
         description="Total end-to-end debate execution duration in milliseconds.",
     )
+    telemetry: QueryTelemetry | None = Field(
+        default=None,
+        description="Actual per-query timing, provider/model, API call count, and token usage telemetry.",
+    )
+
+
+class DebateStreamEvent(BaseModel):
+    """Server-Sent Event payload emitted during live debate orchestration."""
+
+    event: str = Field(description="Event type (e.g. 'planner_completed', 'executor_completed').")
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    agent: str | None = Field(default=None, description="Agent or subsystem name if applicable.")
+    round_number: int | None = Field(default=None, description="Debate round number if applicable.")
+    status: str = Field(default="running", description="Step status: running, completed, failed, skipped, error.")
+    duration_ms: float | None = Field(default=None, description="Step duration in milliseconds if available.")
+    summary: str | None = Field(default=None, description="Concise human-readable status summary.")
+    output: str | None = Field(default=None, description="Public agent output or excerpt (never private CoT).")
+    data: dict[str, Any] | None = Field(default=None, description="Structured event payload.")
 
 
 # ─── Baseline request / response ─────────────────────────────────────────────

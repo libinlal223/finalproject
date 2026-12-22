@@ -680,3 +680,101 @@ async def test_irrelevant_football_evidence_excluded_from_apollo_claims():
     )
     assert report.results[0].status == ClaimStatus.INSUFFICIENT_EVIDENCE
     assert report.results[0].evidence == []
+
+
+@pytest.mark.asyncio
+async def test_query_telemetry_records_provider_model_timing_and_tokens():
+    """
+    Phase 1A: QueryResponse.telemetry and AgentTraceEntry record actual
+    provider, model_id, timing, API call count, and token usage from LLMResponse
+    without introducing any additional LLM calls.
+    """
+    from app.llm.mock_adapter import MockLLMClient
+    from app.llm.base import LLMConfig
+
+    mock_client = MockLLMClient(LLMConfig(extra={"prompt_tokens": 120, "completion_tokens": 80}))
+    mock_provider = AsyncMock()
+    mock_provider.provider_name = lambda: "mock"
+    mock_provider.search.return_value = RetrievalResponse(
+        query="test",
+        status=RetrievalStatus.EMPTY,
+        items=[],
+        total_results=0,
+    )
+    mock_retrieval = EvidenceRetrievalService(provider=mock_provider)
+    orchestrator = DebateOrchestrator(
+        llm_client=mock_client,
+        retrieval_service=mock_retrieval,
+    )
+    resp = await orchestrator.run_debate("Telemetry test query", max_rounds=1)
+
+    assert resp.telemetry is not None
+    assert resp.telemetry.api_calls_made == orchestrator.llm_call_count
+    assert resp.telemetry.usage_status == "available"
+    assert resp.telemetry.unavailable_steps == 0
+    assert resp.telemetry.prompt_tokens == 120 * len(resp.telemetry.steps)
+    assert resp.telemetry.completion_tokens == 80 * len(resp.telemetry.steps)
+    assert resp.telemetry.total_tokens == 200 * len(resp.telemetry.steps)
+    assert "mock" in resp.telemetry.providers_used
+    assert "mock-model-v1" in resp.telemetry.models_used
+    assert all(t.usage_status == "available" and t.total_tokens == 200 for t in resp.trace)
+
+
+@pytest.mark.asyncio
+async def test_query_telemetry_marks_missing_token_metadata_unavailable():
+    """
+    Phase 1A: When provider usage metadata is missing (0/0), telemetry marks
+    usage_status='unavailable' and keeps token counts as None.
+    """
+    from app.llm.mock_adapter import MockLLMClient
+    from app.llm.base import LLMConfig
+
+    mock_client = MockLLMClient(LLMConfig(extra={"prompt_tokens": 0, "completion_tokens": 0}))
+    mock_provider = AsyncMock()
+    mock_provider.provider_name = lambda: "mock"
+    mock_provider.search.return_value = RetrievalResponse(
+        query="test",
+        status=RetrievalStatus.EMPTY,
+        items=[],
+        total_results=0,
+    )
+    mock_retrieval = EvidenceRetrievalService(provider=mock_provider)
+    orchestrator = DebateOrchestrator(
+        llm_client=mock_client,
+        retrieval_service=mock_retrieval,
+    )
+    resp = await orchestrator.run_debate("Unavailable telemetry test", max_rounds=1)
+
+    assert resp.telemetry is not None
+    assert resp.telemetry.usage_status == "unavailable"
+    assert resp.telemetry.prompt_tokens is None
+    assert resp.telemetry.completion_tokens is None
+    assert resp.telemetry.total_tokens is None
+    assert all(s.usage_status == "unavailable" and s.total_tokens is None for s in resp.telemetry.steps)
+    assert all(t.usage_status == "unavailable" and t.total_tokens is None for t in resp.trace)
+
+
+@pytest.mark.asyncio
+async def test_unrelated_new_shepard_excluded_from_apollo_claims():
+    """
+    Unrelated spaceflight articles (such as Blue Origin's New Shepard) must be
+    filtered out for Apollo 11 claims so they neither appear in evidence nor
+    cause irrelevant inconclusive findings.
+    """
+    from app.retrieval.relevance import is_result_topic_relevant
+
+    new_shepard_item = EvidenceItem(
+        title="New Shepard",
+        url="https://en.wikipedia.org/wiki/New_Shepard",
+        snippet="New Shepard is a reusable suborbital launch vehicle developed by Blue Origin for space tourism.",
+    )
+    claim = "Neil Armstrong stepped onto the lunar surface during Apollo 11 at 02:56 UTC."
+    assert is_result_topic_relevant(claim, new_shepard_item) is False
+
+    svc = ClaimVerificationService(llm_client=AsyncMock())
+    report = await svc.verify_claims(
+        claims=[claim],
+        evidence=[new_shepard_item],
+    )
+    assert report.results[0].status == ClaimStatus.INSUFFICIENT_EVIDENCE
+    assert report.results[0].evidence == []

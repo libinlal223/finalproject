@@ -20,37 +20,57 @@ from app.models.schemas import EvidenceItem
 def is_result_topic_relevant(query: str, item: EvidenceItem) -> bool:
     """
     Check if a retrieved search result is topic-relevant or clearly unrelated.
-    Specifically rejects results like high school / college football scores or sports articles
-    for Apollo 11 / spaceflight queries, ensuring keyword overlap alone is never accepted.
+    Rejects:
+      - Sports / high school athletics / football results for non-sports queries.
+      - Unrelated spaceflight vehicles/programs (e.g. Blue Origin New Shepard) when
+        the query specifically targets Apollo 11 / Apollo lunar missions.
+      - Completely unrelated topic domains (e.g. recipes, gardening, clothing).
     """
     q_lower = query.lower()
     combined_text = f"{item.title} {item.snippet} {item.url}".lower()
 
-    # Check for Apollo / Lunar / NASA spaceflight queries
-    is_apollo_space = any(
+    is_sports_query = any(
         term in q_lower
-        for term in ("apollo", "moon landing", "lunar", "armstrong", "aldrin", "spacecraft", "astronaut", "touchdown")
+        for term in ("football", "nfl", "soccer", "basketball", "baseball", "sports", "athletics", "varsity", "quarterback", "scrimmage")
     )
-    if is_apollo_space:
-        # Off-topic sports / football indicators
+
+    if not is_sports_query:
+        # Off-topic sports / football indicators (excluding ambiguous terms like 'touchdown' or 'eagle' alone)
         sports_indicators = [
             "football", "high school football", "quarterback", "scrimmage",
             "yard line", "head coach", "varsity", "roster", "playoff", "nfl", "athletics",
             "basketball", "soccer", "baseball", "conference championship", "maxpreps",
-            "hudl", "espn", "scores"
+            "hudl", "espn", "box score", "game stats", "touchdown pass", "rushing yards",
         ]
         has_sports = any(sp in combined_text for sp in sports_indicators)
+        # Deliberately exclude 'eagle' because sports teams are often named 'Eagles'
         space_indicators = [
             "moon", "lunar", "spaceflight", "astronaut", "nasa", "spacecraft",
-            "orbit", "eagle", "columbia", "armstrong", "aldrin", "collins",
-            "saturn v", "cape kennedy", "tranquility base", "mission elapsed time"
+            "orbit", "apollo 11", "columbia", "armstrong", "aldrin", "collins",
+            "saturn v", "cape kennedy", "tranquility base", "mission elapsed time",
         ]
         has_space_context = any(sp in combined_text for sp in space_indicators)
 
-        # Reject football / athletics results that lack genuine spaceflight context
         if has_sports and not has_space_context:
             return False
         if "high school" in combined_text and ("football" in combined_text or "athletics" in combined_text or "varsity" in combined_text):
+            return False
+
+    # Reject unrelated spaceflight vehicles/programs (e.g. New Shepard, SpaceX, Soyuz)
+    # when the query specifically targets Apollo / Apollo 11 and the result lacks Apollo context
+    targets_apollo = "apollo" in q_lower or any(
+        term in q_lower for term in ("armstrong", "aldrin", "tranquility base", "lunar module eagle")
+    )
+    if targets_apollo and "apollo" not in combined_text:
+        other_space_programs = (
+            "new shepard", "blue origin", "falcon 9", "starship", "spacex",
+            "virgin galactic", "soyuz", "artemis", "space shuttle", "iss ",
+        )
+        if any(prog in combined_text for prog in other_space_programs):
+            return False
+        # Require at least one Apollo-specific anchor if the page is not about Apollo
+        apollo_anchors = ("apollo", "armstrong", "aldrin", "collins", "tranquility", "saturn v", "lunar module")
+        if not any(anc in combined_text for anc in apollo_anchors):
             return False
 
     # Check for completely unrelated topic domains (e.g. gardening, recipes)

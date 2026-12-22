@@ -474,3 +474,337 @@ class TestClaimVerificationService:
 
         with pytest.raises(LLMValidationError, match="output is not valid JSON"):
             await service.verify_claims(["Claim 1"], evidence)
+
+
+    async def test_ddg_timeout_fails_over_quickly_to_wikipedia(self, monkeypatch):
+        """
+        When DuckDuckGo times out or is throttled, DuckDuckGoSearchProvider must
+        fail over to Wikipedia within its tight DDG budget (~2.5s) and return
+        relevant Wikipedia results rather than hanging for 10s.
+        """
+        import time
+        from unittest.mock import MagicMock
+
+        class SlowDDGS:
+            def __init__(self, timeout=2):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def text(self, **kwargs):
+                raise TimeoutError("Simulated DDG timeout")
+
+        monkeypatch.setattr("duckduckgo_search.DDGS", SlowDDGS)
+
+        def fake_post(self_client, *args, **kwargs):
+            raise TimeoutError("Simulated DDG HTML timeout")
+
+        def fake_get(self_client, url, **kwargs):
+            resp = MagicMock()
+            if "api.duckduckgo.com" in url:
+                raise TimeoutError("Simulated DDG Instant Answer timeout")
+            if "en.wikipedia.org" in url:
+                resp.status_code = 200
+                resp.json.return_value = {
+                    "query": {
+                        "search": [
+                            {
+                                "title": "Apollo 11",
+                                "snippet": "Apollo 11 landed on the Moon on July 20, 1969.",
+                            }
+                        ]
+                    }
+                }
+                return resp
+            resp.status_code = 404
+            return resp
+
+        import httpx
+        monkeypatch.setattr(httpx.Client, "post", fake_post)
+        monkeypatch.setattr(httpx.Client, "get", fake_get)
+
+        provider = DuckDuckGoSearchProvider(SearchConfig(max_results=2, timeout_seconds=10))
+        t0 = time.monotonic()
+        res = await provider.search("Apollo 11 landing date")
+        elapsed = time.monotonic() - t0
+
+        assert res.status == RetrievalStatus.SUCCESS
+        assert len(res.items) == 1
+        assert "Apollo 11" in res.items[0].title
+        assert "en.wikipedia.org/wiki/Apollo_11" in res.items[0].url
+        assert elapsed < 3.5
+
+
+class TestDDGCircuitBreaker:
+    """Tests for the concurrency-safe DDG timeout & rate-limit circuit breaker."""
+
+    @pytest.mark.asyncio
+    async def test_single_timeout_keeps_circuit_closed_second_opens_and_falls_back(self, monkeypatch):
+        from unittest.mock import MagicMock
+        import httpx
+        from app.retrieval.ddg_provider import DDGCircuitBreaker
+
+        ddg_calls = {"count": 0}
+
+        class TimeoutDDGS:
+            def __init__(self, timeout=2):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def text(self, **kwargs):
+                ddg_calls["count"] += 1
+                raise TimeoutError("Simulated DDG timeout")
+
+        monkeypatch.setattr("duckduckgo_search.DDGS", TimeoutDDGS)
+
+        def fake_post(self_client, *args, **kwargs):
+            raise TimeoutError("Simulated DDG HTML timeout")
+
+        def fake_get(self_client, url, **kwargs):
+            resp = MagicMock()
+            if "api.duckduckgo.com" in url:
+                raise TimeoutError("Simulated DDG IA timeout")
+            if "en.wikipedia.org" in url:
+                resp.status_code = 200
+                resp.json.return_value = {
+                    "query": {
+                        "search": [
+                            {"title": "Apollo 11", "snippet": "Apollo 11 landed on July 20, 1969."}
+                        ]
+                    }
+                }
+                return resp
+            resp.status_code = 404
+            return resp
+
+        monkeypatch.setattr(httpx.Client, "post", fake_post)
+        monkeypatch.setattr(httpx.Client, "get", fake_get)
+
+        cb = DDGCircuitBreaker(cooldown_seconds=60.0, failure_threshold=2)
+        provider = DuckDuckGoSearchProvider(SearchConfig(max_results=2, timeout_seconds=5), circuit_breaker=cb)
+
+        # 1st timeout: failure_threshold=2 so circuit stays closed
+        res1 = await provider.search("Apollo 11 landing")
+        assert res1.status == RetrievalStatus.SUCCESS
+        assert cb.is_open() is False
+        assert cb.ddg_attempts == 1
+        assert cb.ddg_failures == 1
+
+        # 2nd consecutive timeout: circuit opens
+        res2 = await provider.search("Apollo 11 Eagle")
+        assert res2.status == RetrievalStatus.SUCCESS
+        assert cb.is_open() is True
+        assert cb.ddg_attempts == 2
+        assert cb.ddg_failures == 2
+
+        # 3rd search during cooldown: skips DDG completely and uses Wikipedia fallback
+        calls_before = ddg_calls["count"]
+        res3 = await provider.search("Apollo 11 Neil Armstrong")
+        assert res3.status == RetrievalStatus.SUCCESS
+        assert "en.wikipedia.org/wiki/Apollo_11" in res3.items[0].url
+        assert ddg_calls["count"] == calls_before
+        assert cb.ddg_skipped_open == 1
+
+    @pytest.mark.asyncio
+    async def test_explicit_rate_limit_opens_circuit_immediately(self, monkeypatch):
+        from unittest.mock import MagicMock
+        import httpx
+        from app.retrieval.ddg_provider import DDGCircuitBreaker
+
+        ddg_calls = {"count": 0}
+
+        class RateLimitedDDGS:
+            def __init__(self, timeout=2):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def text(self, **kwargs):
+                ddg_calls["count"] += 1
+                raise RuntimeError("202 Ratelimit")
+
+        monkeypatch.setattr("duckduckgo_search.DDGS", RateLimitedDDGS)
+
+        def fake_post(self_client, *args, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 202
+            return resp
+
+        def fake_get(self_client, url, **kwargs):
+            resp = MagicMock()
+            if "en.wikipedia.org" in url:
+                resp.status_code = 200
+                resp.json.return_value = {
+                    "query": {
+                        "search": [
+                            {"title": "Apollo 11", "snippet": "Apollo 11 first Moon landing."}
+                        ]
+                    }
+                }
+                return resp
+            resp.status_code = 404
+            return resp
+
+        monkeypatch.setattr(httpx.Client, "post", fake_post)
+        monkeypatch.setattr(httpx.Client, "get", fake_get)
+
+        cb = DDGCircuitBreaker(cooldown_seconds=60.0, failure_threshold=2)
+        provider = DuckDuckGoSearchProvider(SearchConfig(max_results=2, timeout_seconds=5), circuit_breaker=cb)
+
+        # Single explicit rate limit opens the circuit immediately
+        res1 = await provider.search("Apollo 11")
+        assert res1.status == RetrievalStatus.SUCCESS
+        assert cb.is_open() is True
+        assert cb.ddg_failures == 1
+
+        # Next search skips DDG
+        calls_before = ddg_calls["count"]
+        res2 = await provider.search("Apollo 11 EVA")
+        assert res2.status == RetrievalStatus.SUCCESS
+        assert ddg_calls["count"] == calls_before
+        assert cb.ddg_skipped_open == 1
+
+    @pytest.mark.asyncio
+    async def test_cooldown_recovery_and_no_concurrent_ddg_flood(self, monkeypatch):
+        import asyncio
+        import threading
+        import time
+        from unittest.mock import MagicMock
+        import httpx
+        from app.retrieval.ddg_provider import DDGCircuitBreaker
+
+        probe_started = threading.Event()
+        release_probe = threading.Event()
+        ddg_calls = {"count": 0}
+        ddg_lock = threading.Lock()
+        mode = {"fail": True}
+
+        class ControlledDDGS:
+            def __init__(self, timeout=2):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def text(self, **kwargs):
+                query = kwargs.get("keywords", "")
+                with ddg_lock:
+                    ddg_calls["count"] += 1
+                if mode["fail"]:
+                    raise RuntimeError("202 Ratelimit")
+                probe_started.set()
+                time.sleep(0.1)
+                return [{"title": f"DDG {query}", "href": "https://example.org/apollo11", "body": "Apollo 11 mission."}]
+
+        monkeypatch.setattr("duckduckgo_search.DDGS", ControlledDDGS)
+
+        def fake_post(self_client, *args, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 202
+            return resp
+
+        def fake_get(self_client, url, **kwargs):
+            resp = MagicMock()
+            if "en.wikipedia.org" in url:
+                resp.status_code = 200
+                resp.json.return_value = {
+                    "query": {
+                        "search": [
+                            {"title": "Apollo 11", "snippet": "Apollo 11 fallback snippet."}
+                        ]
+                    }
+                }
+                return resp
+            resp.status_code = 404
+            return resp
+
+        monkeypatch.setattr(httpx.Client, "post", fake_post)
+        monkeypatch.setattr(httpx.Client, "get", fake_get)
+
+        cb = DDGCircuitBreaker(cooldown_seconds=1.0, failure_threshold=2)
+        provider = DuckDuckGoSearchProvider(SearchConfig(max_results=2, timeout_seconds=5), circuit_breaker=cb)
+
+        # Trip the circuit via explicit rate limit
+        await provider.search("trip circuit")
+        assert cb.is_open() is True
+        assert ddg_calls["count"] == 1
+
+        # Wait for cooldown to expire, then switch DDG to healthy mode
+        time.sleep(1.05)
+        mode["fail"] = False
+
+        # Launch 5 concurrent searches right as cooldown expires:
+        # Only 1 half-open probe should hit DDG; the other 4 should skip DDG and use fallback.
+        results = await asyncio.gather(
+            provider.search("q1"),
+            provider.search("q2"),
+            provider.search("q3"),
+            provider.search("q4"),
+            provider.search("q5"),
+        )
+        assert all(r.status == RetrievalStatus.SUCCESS for r in results)
+        # Exactly 1 probe went to DDG (total 2 DDG calls including initial trip), 4 skipped
+        assert ddg_calls["count"] == 2
+        assert cb.ddg_skipped_open == 4
+        assert cb.is_open() is False
+
+        # Now that circuit is closed, subsequent request uses DDG normally
+        res_after = await provider.search("q6")
+        assert res_after.status == RetrievalStatus.SUCCESS
+        assert ddg_calls["count"] == 3
+        assert res_after.items[0].url == "https://example.org/apollo11"
+
+    @pytest.mark.asyncio
+    async def test_independent_providers_isolate_user_circuit_state(self, monkeypatch):
+        from unittest.mock import MagicMock
+        import httpx
+
+        class SelectiveDDGS:
+            def __init__(self, timeout=2):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def text(self, **kwargs):
+                query = kwargs.get("keywords", "")
+                if "fail" in query:
+                    raise RuntimeError("429 Too Many Requests")
+                return [{"title": "Healthy Result", "href": "https://nasa.gov/apollo11", "body": "Apollo 11 details."}]
+
+        monkeypatch.setattr("duckduckgo_search.DDGS", SelectiveDDGS)
+
+        def fake_post(self_client, *args, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 429
+            return resp
+
+        def fake_get(self_client, url, **kwargs):
+            resp = MagicMock()
+            if "en.wikipedia.org" in url:
+                resp.status_code = 200
+                resp.json.return_value = {"query": {"search": [{"title": "Apollo 11", "snippet": "Fallback."}]}}
+                return resp
+            resp.status_code = 404
+            return resp
+
+        monkeypatch.setattr(httpx.Client, "post", fake_post)
+        monkeypatch.setattr(httpx.Client, "get", fake_get)
+
+        user_a_provider = DuckDuckGoSearchProvider(SearchConfig(max_results=2, timeout_seconds=5))
+        user_b_provider = DuckDuckGoSearchProvider(SearchConfig(max_results=2, timeout_seconds=5))
+
+        await user_a_provider.search("fail query")
+        assert user_a_provider.circuit_breaker.is_open() is True
+        assert user_b_provider.circuit_breaker.is_open() is False
+
+        res_b = await user_b_provider.search("Apollo 11")
+        assert res_b.status == RetrievalStatus.SUCCESS
+        assert res_b.items[0].url == "https://nasa.gov/apollo11"
+        assert user_b_provider.circuit_breaker.ddg_attempts == 1
+        assert user_b_provider.circuit_breaker.ddg_failures == 0
+

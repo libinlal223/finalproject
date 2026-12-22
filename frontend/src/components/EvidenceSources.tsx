@@ -26,11 +26,11 @@ export const EvidenceSources: React.FC<EvidenceSourcesProps> = ({ sources }) => 
         <div>
           <h3 className="section-title">Grounded Evidence & Citations</h3>
           <p className="section-subtitle">
-            External empirical documents retrieved, normalized, and verified by the system.
+            External empirical documents retrieved and normalized for claim auditing (retrieval alone does not verify a claim).
           </p>
         </div>
         <span className="badge badge-accent">
-          {sources.length} Verified {sources.length === 1 ? 'Source' : 'Sources'}
+          {sources.length} Retrieved {sources.length === 1 ? 'Source' : 'Sources'}
         </span>
       </div>
 

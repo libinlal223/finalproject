@@ -11,6 +11,7 @@ Tests for VADER Stage 2:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -265,3 +266,73 @@ class TestGeminiAdapterBehavior:
             err = exc_info.value
             assert err.retry_after == 12.5
             assert "Gemini rate limit" in str(err)
+
+
+class TestPersistentClientReuse:
+    """Verifies persistent client reuse, key isolation, and shutdown cleanup."""
+
+    async def test_gemini_reuses_configure_and_model_for_same_key_and_cleans_up(self, monkeypatch):
+        from app.llm.gemini_adapter import close_gemini_clients
+
+        close_gemini_clients()
+        monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyReuseKey1234567890abcdef")
+        get_settings.cache_clear()
+
+        client = GeminiLLMClient(LLMConfig(model_id="gemini-3.5-flash-lite", max_retries=0))
+
+        with patch("google.generativeai.configure") as mock_configure, \
+             patch("google.generativeai.GenerativeModel") as mock_gen_model:
+
+            mock_instance = MagicMock()
+            mock_chat = MagicMock()
+            mock_resp = MagicMock()
+            mock_resp.text = "OK"
+            mock_resp.prompt_feedback = None
+            mock_resp.candidates = []
+            mock_resp.usage_metadata = MagicMock(prompt_token_count=10, candidates_token_count=5)
+            mock_chat.send_message.return_value = mock_resp
+            mock_instance.start_chat.return_value = mock_chat
+            mock_gen_model.return_value = mock_instance
+
+            await asyncio.gather(
+                client.complete([LLMMessage("user", "First")]),
+                client.complete([LLMMessage("user", "Second")]),
+            )
+
+            assert mock_configure.call_count == 1
+            assert mock_gen_model.call_count == 1
+
+            # Rotating API key must trigger reconfiguration & new model
+            monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyRotatedKey1234567890abcd")
+            get_settings.cache_clear()
+            await client.complete([LLMMessage("user", "Third")])
+            assert mock_configure.call_count == 2
+            assert mock_gen_model.call_count == 2
+
+        close_gemini_clients()
+
+    async def test_groq_reuses_async_client_for_same_key_and_closes_on_shutdown(self, monkeypatch):
+        from app.llm.groq_adapter import close_groq_clients
+
+        await close_groq_clients()
+        monkeypatch.setenv("GROQ_API_KEY", "gsk_reuse_key_1234567890abcdef")
+        get_settings.cache_clear()
+
+        client = GroqLLMClient(LLMConfig(model_id="openai/gpt-oss-120b", max_retries=0))
+        mock_async_client = MagicMock()
+        mock_completion = MagicMock()
+        mock_completion.model = "openai/gpt-oss-120b"
+        mock_completion.choices = [MagicMock(message=MagicMock(content="OK"), finish_reason="stop")]
+        mock_completion.usage = MagicMock(prompt_tokens=15, completion_tokens=5)
+        mock_async_client.chat.completions.create = AsyncMock(return_value=mock_completion)
+        mock_async_client.close = AsyncMock()
+
+        with patch("groq.AsyncGroq", return_value=mock_async_client) as mock_cls:
+            await asyncio.gather(
+                client.complete([LLMMessage("user", "One")]),
+                client.complete([LLMMessage("user", "Two")]),
+            )
+            assert mock_cls.call_count == 1
+
+            await close_groq_clients()
+            mock_async_client.close.assert_awaited_once()

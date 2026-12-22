@@ -116,6 +116,18 @@ class Settings(BaseSettings):
     llm_max_tokens: int = Field(default=2048, ge=1, le=32768)
     llm_timeout_seconds: int = Field(default=60, ge=1, le=300)
     llm_max_retries: int = Field(default=3, ge=0, le=10)
+    llm_max_calls_per_query: int = Field(default=20, ge=1, le=50)
+    llm_max_tokens_per_query: int = Field(default=32000, ge=1000, le=500000)
+    groq_tpm_budget: int = Field(
+        default=0,
+        ge=0,
+        description="Optional per-query/minute token budget for Groq (0 = disabled).",
+    )
+    gemini_tpm_budget: int = Field(
+        default=0,
+        ge=0,
+        description="Optional per-query/minute token budget for Gemini (0 = disabled).",
+    )
 
     # ── Agent-specific LLM assignments ───────────────────────────────────────
     planner_provider: LLMProvider | None = Field(default=None, description="Provider override for Planner")
@@ -154,6 +166,18 @@ class Settings(BaseSettings):
     )
     search_max_results: int = Field(default=5, ge=1, le=20)
     search_timeout_seconds: int = Field(default=10, ge=1, le=60)
+    ddg_circuit_cooldown_seconds: float = Field(
+        default=90.0,
+        ge=5.0,
+        le=600.0,
+        description="Cooldown in seconds before probing DuckDuckGo again after circuit opens.",
+    )
+    ddg_circuit_failure_threshold: int = Field(
+        default=2,
+        ge=1,
+        le=10,
+        description="Consecutive qualifying DDG timeout failures before opening the circuit.",
+    )
 
     # ── Input limits (request validation) ────────────────────────────────────
     max_query_length: int = Field(

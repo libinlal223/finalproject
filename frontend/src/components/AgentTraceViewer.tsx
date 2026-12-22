@@ -103,6 +103,18 @@ export const AgentTraceViewer: React.FC<AgentTraceViewerProps> = ({ trace }) => 
                     </span>
                   </div>
                   <div className="trace-timestamp">
+                    {entry.provider && entry.model_id && (
+                      <span className="trace-duration-tag" style={{ marginRight: '6px' }}>
+                        {entry.provider}/{entry.model_id}
+                      </span>
+                    )}
+                    {entry.usage_status && (
+                      <span className="trace-duration-tag" style={{ marginRight: '6px' }}>
+                        {entry.usage_status === 'available' && entry.total_tokens != null
+                          ? `${entry.total_tokens} tok`
+                          : 'Tokens: Unavailable'}
+                      </span>
+                    )}
                     {entry.duration_ms !== undefined && entry.duration_ms !== null && (
                       <span className="trace-duration-tag">
                         ⏱️ {(entry.duration_ms / 1000).toFixed(2)}s

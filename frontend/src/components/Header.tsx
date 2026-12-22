@@ -76,7 +76,16 @@ export const Header: React.FC = () => {
               </span>
               {health && (
                 <span className="status-meta">
-                  Provider: <strong>{health.llm_provider.toUpperCase()}</strong> | v{health.version}
+                  {health.active_providers && health.active_providers.length > 1 ? (
+                    <>
+                      Default: <strong>{health.llm_provider.toUpperCase()}</strong> | Active:{' '}
+                      <strong>{health.active_providers.map((p) => p.toUpperCase()).join(' + ')}</strong> | v{health.version}
+                    </>
+                  ) : (
+                    <>
+                      Provider: <strong>{health.llm_provider.toUpperCase()}</strong> | v{health.version}
+                    </>
+                  )}
                 </span>
               )}
             </div>

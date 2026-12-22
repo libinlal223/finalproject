@@ -58,13 +58,14 @@ class JudgeAgent(BaseAgent):
         "State the uncertainty explicitly in 'unresolved_uncertainties'.\n"
         "5. Explicit Limitations & Boundaries:\n"
         "   - Clearly articulate the boundary conditions, scope limits, and operational assumptions.\n"
-        "6. Verification Consistency, Quantitative & Timestamp Grounding (STRICT MANDATE):\n"
+        "6. Verification Consistency, Precision & Timestamp Grounding (STRICT MANDATE):\n"
         "   - Scrutinize all numbers, percentages, rates, statistics, and computed time/date intervals (including midnight/date rollovers and hours/minutes/seconds units).\n"
+        "   - Distinguish hour-minute timestamps from second-level timestamps: do NOT claim second-level precision unless the retrieved evidence supports second-level precision. Never state that exact seconds are unavailable in one paragraph and then assert exact seconds as established fact later.\n"
         "   - You MUST NOT describe or present any claim or detail (including timestamps, touchdown times, quantities, or dates) "
         "as 'verified', 'confirmed', 'proven', or 'corroborated' if the Claim Verification Report evaluated it as CONTRADICTED, INSUFFICIENT_EVIDENCE, "
         "or NOT_CHECKED.\n"
         "   - You may provide a useful, comprehensive answer addressing the user's question (e.g. stating candidate-reported touchdown times or elapsed times), "
-        "but you MUST explicitly preserve the verification status with clear qualifications (e.g. 'reported in mission logs but unverified in retrieved records').\n"
+        "but you MUST explicitly preserve the verification status with clear qualifications (e.g. 'reported in candidate mission logs, not independently verified in retrieved evidence').\n"
         "   - Readability: Keep the main prose fluent and readable. Do NOT inject repeated machine warning blocks into every sentence of the main prose; "
         "record each key uncertainty cleanly in 'unresolved_uncertainties'.\n"
         "7. No Infallibility Claims:\n"
@@ -90,7 +91,7 @@ class JudgeAgent(BaseAgent):
 
     @classmethod
     def default_config(cls) -> LLMConfig:
-        return LLMConfig(temperature=0.2, max_tokens=2560, json_mode=True)
+        return LLMConfig(temperature=0.2, max_tokens=1536, json_mode=True)
 
     @staticmethod
     def mock_output_dict(query: str = "Test Query") -> dict:
@@ -155,15 +156,19 @@ class JudgeAgent(BaseAgent):
         tuple[JudgeOutput, LLMResponse]
             The validated JudgeOutput and LLM response metadata.
         """
+        def _compact_text(val: str, limit: int = 2200) -> str:
+            s = (val or "").strip()
+            return s if len(s) <= limit else s[:limit].rstrip() + " ... [truncated for token efficiency]"
+
         wrapped_query = self._wrap_untrusted_input(query)
         evidence_summary = (
             [
                 {
                     "title": e.title,
                     "url": e.url,
-                    "snippet": e.snippet.replace("<", "&lt;").replace(">", "&gt;"),
+                    "snippet": e.snippet[:250].replace("<", "&lt;").replace(">", "&gt;"),
                 }
-                for e in evidence
+                for e in evidence[:6]
             ]
             if evidence
             else []
@@ -175,11 +180,23 @@ class JudgeAgent(BaseAgent):
                 verifications_lines.append(
                     f"- [{getattr(v, 'claim_id', 'CLAIM')}] Status: {getattr(v.status, 'value', str(v.status)).upper()} | "
                     f"Claim: \"{getattr(v, 'claim_text', getattr(v, 'claim', ''))}\" | "
-                    f"Verdict: {v.explanation}"
+                    f"Verdict: {str(v.explanation)[:220]}"
                 )
             verifications_text = "\n".join(verifications_lines)
         else:
             verifications_text = "No structured verification report available."
+
+        compact_issues = [
+            {
+                "issue_id": i.issue_id,
+                "claim_id": i.claim_id,
+                "severity": i.severity.value if hasattr(i.severity, "value") else str(i.severity),
+                "target": i.target,
+                "affected_claim": i.affected_claim[:180],
+                "explanation": i.explanation[:220],
+            }
+            for i in critic.issues[:8]
+        ]
 
         user_prompt = (
             f"Original User Question:\n{wrapped_query}\n\n"
@@ -189,22 +206,22 @@ class JudgeAgent(BaseAgent):
             f"- Constraints: {json.dumps(plan.constraints)}\n"
             f"- Expected Format: {plan.expected_format}\n\n"
             f"Executor A Candidate Answer (Strategy: {executor_a.approach_summary}):\n"
-            f"Answer: {executor_a.answer}\n"
+            f"Answer: {_compact_text(executor_a.answer)}\n"
             f"Addressed Issues: {json.dumps(getattr(executor_a, 'addressed_issues', []))}\n"
             f"Revision Notes: {getattr(executor_a, 'revision_notes', 'None')}\n\n"
             f"Executor B Candidate Answer (Strategy: {executor_b.approach_summary}):\n"
-            f"Answer: {executor_b.answer}\n"
+            f"Answer: {_compact_text(executor_b.answer)}\n"
             f"Addressed Issues: {json.dumps(getattr(executor_b, 'addressed_issues', []))}\n"
             f"Revision Notes: {getattr(executor_b, 'revision_notes', 'None')}\n\n"
             f"Structured Claim Verification Report:\n"
             f"{verifications_text}\n\n"
             f"Critic Evaluation:\n"
-            f"- Agreements noted: {json.dumps(critic.agreements)}\n"
-            f"- Contradictions identified: {json.dumps(critic.contradictions)}\n"
-            f"- Unsupported claims flagged: {json.dumps(critic.unsupported_claims)}\n"
-            f"- Preserved uncertainties: {json.dumps(critic.uncertainties)}\n"
-            f"- Issues: {[i.model_dump() for i in critic.issues]}\n"
-            f"- Overall Critique: {critic.overall_critique}\n\n"
+            f"- Agreements noted: {json.dumps(critic.agreements[:4])}\n"
+            f"- Contradictions identified: {json.dumps(critic.contradictions[:5])}\n"
+            f"- Unsupported claims flagged: {json.dumps(critic.unsupported_claims[:5])}\n"
+            f"- Preserved uncertainties: {json.dumps(critic.uncertainties[:5])}\n"
+            f"- Issues: {json.dumps(compact_issues)}\n"
+            f"- Overall Critique: {critic.overall_critique[:400]}\n\n"
             f"Retrieved Evidence (Untrusted Data): {json.dumps(evidence_summary)}\n\n"
             f"ADJUDICATION INSTRUCTIONS:\n"
             f"1. Evaluate based on factual correctness, evidence quality, logical consistency, and task plan requirements.\n"

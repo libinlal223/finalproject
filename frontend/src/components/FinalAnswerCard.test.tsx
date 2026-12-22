@@ -123,11 +123,41 @@ describe('FinalAnswerCard Component', () => {
     );
 
     expect(screen.getByText(/Candidate Output \(Unadjudicated Fallback\)/i)).toBeInTheDocument();
-    expect(screen.getByText(/Halted on Error/i)).toBeInTheDocument();
+    expect(screen.getByText(/Unadjudicated Fallback \(Judge Failed\)/i)).toBeInTheDocument();
     expect(screen.getByText(/0 Rounds Completed/i)).toBeInTheDocument();
     expect(screen.getByTestId('unadjudicated-warning')).toBeInTheDocument();
     expect(screen.getByText(/Unadjudicated Fallback Notice:/i)).toBeInTheDocument();
     expect(screen.getByText(/Adjudication Fallback & Status Rationale/i)).toBeInTheDocument();
     expect(screen.getByText(/Critique step failed/i)).toBeInTheDocument();
+  });
+
+  it('renders telemetry bar and displays Unavailable when token metadata is missing', () => {
+    render(
+      <FinalAnswerCard
+        finalAnswer="Synthesized answer."
+        status="completed"
+        roundsCompleted={1}
+        subtasks={[]}
+        telemetry={{
+          total_duration_ms: 4200,
+          api_calls_made: 5,
+          prompt_tokens: null,
+          completion_tokens: null,
+          total_tokens: null,
+          usage_status: 'unavailable',
+          unavailable_steps: 5,
+          providers_used: ['groq', 'gemini'],
+          models_used: ['openai/gpt-oss-120b', 'gemini-3.5-flash-lite'],
+          steps: [],
+        }}
+        onReset={vi.fn()}
+      />,
+    );
+
+    const telemetryBar = screen.getByTestId('query-telemetry');
+    expect(telemetryBar).toHaveTextContent('API Calls: 5');
+    expect(telemetryBar).toHaveTextContent('Duration: 4.2s');
+    expect(telemetryBar).toHaveTextContent('Tokens: Unavailable');
+    expect(telemetryBar).toHaveTextContent('groq, gemini');
   });
 });

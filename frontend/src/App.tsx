@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Header } from './components/Header';
 import { QueryForm } from './components/QueryForm';
 import { LoadingIndicator } from './components/LoadingIndicator';
@@ -8,17 +8,169 @@ import { AgentTraceViewer } from './components/AgentTraceViewer';
 import { EvidenceSources } from './components/EvidenceSources';
 import { ClaimVerificationPanel } from './components/ClaimVerificationPanel';
 import { ErrorMessage } from './components/ErrorMessage';
-import { submitQuery, ApiError } from './services/api';
-import type { LLMProvider, QueryResponse } from './types/api';
+import { streamQuery, ApiError } from './services/api';
+import type {
+  ClaimVerificationReport,
+  DebateRound,
+  DebateStreamEvent,
+  EvidenceItem,
+  LiveDebateState,
+  LLMProvider,
+  QueryResponse,
+  QueryTelemetry,
+} from './types/api';
 import './App.css';
 
 type TabType = 'overview' | 'verification' | 'rounds' | 'trace' | 'evidence';
 
+function createInitialLiveState(maxRounds: number): LiveDebateState {
+  return {
+    startedAtMs: Date.now(),
+    currentStage: 'Connecting to VADER live execution stream...',
+    currentRound: 0,
+    maxRounds,
+    subtasks: [],
+    steps: {
+      planner: { state: 'waiting' },
+      executor_a: { state: 'waiting' },
+      executor_b: { state: 'waiting' },
+      retrieval: { state: 'waiting' },
+      claim_verifier: { state: 'waiting' },
+      critic: { state: 'waiting' },
+      judge: { state: 'waiting' },
+    },
+    sources: [],
+    verificationReport: null,
+    rounds: [],
+    telemetry: null,
+  };
+}
+
+function applyStreamEvent(prev: LiveDebateState, ev: DebateStreamEvent): LiveDebateState {
+  const next: LiveDebateState = {
+    ...prev,
+    steps: { ...prev.steps },
+    currentStage: ev.summary || prev.currentStage,
+    currentRound: ev.round_number ?? prev.currentRound,
+  };
+
+  switch (ev.event) {
+    case 'query_started':
+      if (typeof ev.data?.max_rounds === 'number') {
+        next.maxRounds = ev.data.max_rounds;
+      }
+      break;
+    case 'planner_started':
+      next.steps.planner = { state: 'running', summary: ev.summary };
+      break;
+    case 'planner_completed':
+      next.steps.planner = {
+        state: ev.status === 'failed' ? 'failed' : 'completed',
+        durationMs: ev.duration_ms,
+        summary: ev.summary,
+        output: ev.output,
+      };
+      if (Array.isArray(ev.data?.subtasks)) {
+        next.subtasks = ev.data.subtasks as string[];
+      }
+      break;
+    case 'executors_started':
+      next.steps.executor_a = { state: 'running', summary: 'Generating deductive candidate...' };
+      next.steps.executor_b = { state: 'running', summary: 'Generating empirical candidate...' };
+      break;
+    case 'executor_completed':
+    case 'revision_completed': {
+      const role = ev.agent === 'executor_a' ? 'executor_a' : ev.agent === 'executor_b' ? 'executor_b' : null;
+      if (role) {
+        next.steps[role] = {
+          state: ev.status === 'failed' ? 'failed' : 'completed',
+          durationMs: ev.duration_ms,
+          summary: ev.summary,
+          output: ev.output ?? next.steps[role].output,
+        };
+      }
+      break;
+    }
+    case 'retrieval_started':
+      next.steps.retrieval = { state: 'running', summary: ev.summary };
+      break;
+    case 'retrieval_completed':
+      next.steps.retrieval = {
+        state: ev.status === 'failed' ? 'failed' : 'completed',
+        durationMs: ev.duration_ms,
+        summary: ev.summary,
+      };
+      if (Array.isArray(ev.data?.sources)) {
+        next.sources = ev.data.sources as EvidenceItem[];
+      }
+      break;
+    case 'verification_started':
+      next.steps.claim_verifier = { state: 'running', summary: ev.summary };
+      break;
+    case 'verification_completed':
+      next.steps.claim_verifier = {
+        state: ev.status === 'failed' ? 'failed' : 'completed',
+        durationMs: ev.duration_ms,
+        summary: ev.summary,
+      };
+      if (ev.data?.verification_report) {
+        next.verificationReport = ev.data.verification_report as ClaimVerificationReport;
+      }
+      break;
+    case 'critic_started':
+      next.steps.critic = { state: 'running', summary: ev.summary };
+      break;
+    case 'critic_completed':
+      next.steps.critic = {
+        state: ev.status === 'failed' ? 'failed' : 'completed',
+        durationMs: ev.duration_ms,
+        summary: ev.summary,
+        output: ev.output,
+      };
+      break;
+    case 'revision_started':
+      next.steps.executor_a = { ...next.steps.executor_a, state: 'running', summary: `Revising for Round ${ev.round_number ?? ''}` };
+      next.steps.executor_b = { ...next.steps.executor_b, state: 'running', summary: `Revising for Round ${ev.round_number ?? ''}` };
+      break;
+    case 'round_completed':
+      if (ev.data?.debate_round) {
+        next.rounds = [...next.rounds, ev.data.debate_round as DebateRound];
+      }
+      break;
+    case 'judge_started':
+      next.steps.judge = { state: 'running', summary: ev.summary };
+      break;
+    case 'judge_completed':
+      next.steps.judge = {
+        state: ev.status === 'failed' ? 'failed' : 'completed',
+        durationMs: ev.duration_ms,
+        summary: ev.summary,
+        output: ev.output,
+      };
+      break;
+    case 'telemetry_updated':
+      if (ev.data?.telemetry) {
+        next.telemetry = ev.data.telemetry as QueryTelemetry;
+      }
+      break;
+  }
+
+  return next;
+}
+
 export const App: React.FC = () => {
   const [response, setResponse] = useState<QueryResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [liveState, setLiveState] = useState<LiveDebateState | null>(null);
   const [error, setError] = useState<{ message: string; code?: string } | null>(null);
   const [activeTab, setActiveTab] = useState<TabType>('overview');
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   // Track last query for retry functionality
   const [lastSubmitted, setLastSubmitted] = useState<{
@@ -33,19 +185,33 @@ export const App: React.FC = () => {
     provider: LLMProvider | null,
   ) => {
     if (isLoading) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setIsLoading(true);
     setError(null);
+    setLiveState(createInitialLiveState(maxRounds));
     setLastSubmitted({ query, maxRounds, provider });
 
     try {
-      const data = await submitQuery({
-        query,
-        max_rounds: maxRounds,
-        llm_provider: provider || undefined,
-      });
+      const data = await streamQuery(
+        {
+          query,
+          max_rounds: maxRounds,
+          llm_provider: provider || undefined,
+        },
+        (ev) => {
+          setLiveState((prev) => applyStreamEvent(prev ?? createInitialLiveState(maxRounds), ev));
+        },
+        controller.signal,
+      );
       setResponse(data);
       setActiveTab('overview');
     } catch (err: unknown) {
+      if (err instanceof ApiError && err.code === 'aborted') {
+        return;
+      }
       if (err instanceof ApiError) {
         setError({ message: err.message, code: err.code });
       } else if (err instanceof Error) {
@@ -65,7 +231,9 @@ export const App: React.FC = () => {
   };
 
   const handleReset = () => {
+    abortRef.current?.abort();
     setResponse(null);
+    setLiveState(null);
     setError(null);
     setActiveTab('overview');
   };
@@ -88,7 +256,7 @@ export const App: React.FC = () => {
           <QueryForm onSubmit={handleQuerySubmit} isLoading={isLoading} />
         )}
 
-        {isLoading && <LoadingIndicator />}
+        {isLoading && <LoadingIndicator liveState={liveState} />}
 
         {response && !isLoading && (
           <div className="results-container">
@@ -187,6 +355,7 @@ export const App: React.FC = () => {
                     unresolvedUncertainties={response.unresolved_uncertainties}
                     totalDurationMs={response.total_duration_ms}
                     verificationReport={response.verification_report}
+                    telemetry={response.telemetry}
                     onReset={handleReset}
                   />
 

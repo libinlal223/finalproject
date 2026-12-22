@@ -175,8 +175,6 @@ async def retrieve_for_claims(
         async with semaphore:
             try:
                 resp = await retrieval_service.retrieve(query, max_results=max_results_per_claim)
-                # Polite stagger to prevent burst-triggered rate limits
-                await asyncio.sleep(0.2)
                 return claim, resp
             except Exception as exc:
                 logger.warning("Targeted retrieval failed for claim %r: %s", claim, exc)
